@@ -1,0 +1,415 @@
+"""SQLite 持久化：连接元数据、累计流量与运行状态。"""
+from __future__ import annotations
+
+import json
+import sqlite3
+import threading
+import time
+from contextlib import contextmanager
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Iterable, Iterator
+
+from .models import ObservedConnection
+
+SCHEMA_VERSION = 1
+
+
+class StorageError(RuntimeError):
+    """本地数据库不可用或写入失败。"""
+
+
+@dataclass(frozen=True)
+class SyncResult:
+    observed: int
+    inserted: int
+    closed: int
+
+
+@dataclass(frozen=True)
+class StorageStats:
+    total_connections: int
+    active_connections: int
+    earliest_started_at: int | None
+    latest_started_at: int | None
+    file_size: int
+
+
+_SCHEMA_SQL = """
+CREATE TABLE IF NOT EXISTS connections (
+    id               TEXT PRIMARY KEY,
+    started_at       INTEGER NOT NULL,
+    first_seen_at    INTEGER NOT NULL,
+    last_seen_at     INTEGER NOT NULL,
+    ended_at         INTEGER,
+    active           INTEGER NOT NULL DEFAULT 1 CHECK (active IN (0, 1)),
+    app              TEXT NOT NULL,
+    site             TEXT NOT NULL,
+    proxy_node       TEXT NOT NULL,
+    proxy_group      TEXT NOT NULL DEFAULT '',
+    subscription     TEXT NOT NULL,
+    network          TEXT NOT NULL DEFAULT '',
+    connection_type  TEXT NOT NULL DEFAULT '',
+    rule             TEXT NOT NULL DEFAULT '',
+    chains_json      TEXT NOT NULL DEFAULT '[]',
+    upload_bytes     INTEGER NOT NULL DEFAULT 0 CHECK (upload_bytes >= 0),
+    download_bytes   INTEGER NOT NULL DEFAULT 0 CHECK (download_bytes >= 0),
+    updated_at       INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_connections_started ON connections (started_at);
+CREATE INDEX IF NOT EXISTS idx_connections_subscription ON connections (subscription);
+CREATE INDEX IF NOT EXISTS idx_connections_node ON connections (proxy_node);
+CREATE INDEX IF NOT EXISTS idx_connections_site ON connections (site);
+CREATE INDEX IF NOT EXISTS idx_connections_app ON connections (app);
+CREATE INDEX IF NOT EXISTS idx_connections_active_seen ON connections (active, last_seen_at);
+
+CREATE TABLE IF NOT EXISTS meta (
+    key         TEXT PRIMARY KEY,
+    value       TEXT NOT NULL,
+    updated_at  INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS guard_events (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    at_ms       INTEGER NOT NULL,
+    kind        TEXT NOT NULL,
+    ok          INTEGER NOT NULL CHECK (ok IN (0, 1)),
+    code        TEXT NOT NULL DEFAULT '',
+    message     TEXT NOT NULL,
+    detail_json TEXT NOT NULL DEFAULT '{}'
+);
+CREATE INDEX IF NOT EXISTS idx_guard_events_at ON guard_events (at_ms);
+"""
+
+_UPSERT_SQL = """
+INSERT INTO connections (
+    id, started_at, first_seen_at, last_seen_at, ended_at, active,
+    app, site, proxy_node, proxy_group, subscription, network,
+    connection_type, rule, chains_json, upload_bytes, download_bytes, updated_at
+) VALUES (?, ?, ?, ?, NULL, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+ON CONFLICT(id) DO UPDATE SET
+    started_at      = MIN(connections.started_at, excluded.started_at),
+    last_seen_at    = excluded.last_seen_at,
+    ended_at        = NULL,
+    active          = 1,
+    app             = excluded.app,
+    site            = excluded.site,
+    proxy_node      = excluded.proxy_node,
+    proxy_group     = excluded.proxy_group,
+    subscription    = excluded.subscription,
+    network         = excluded.network,
+    connection_type = excluded.connection_type,
+    rule            = excluded.rule,
+    chains_json     = excluded.chains_json,
+    upload_bytes    = MAX(connections.upload_bytes, excluded.upload_bytes),
+    download_bytes  = MAX(connections.download_bytes, excluded.download_bytes),
+    updated_at      = excluded.updated_at
+"""
+
+
+def _now_ms() -> int:
+    return int(time.time() * 1000)
+
+
+class Storage:
+    """线程安全（单进程内）的 SQLite 封装。
+
+    WAL 模式允许采集进程与看板进程同时访问同一数据库文件。
+    """
+
+    def __init__(self, db_path: str | Path):
+        self.path = Path(db_path).expanduser()
+        self._lock = threading.RLock()
+        self._conn: sqlite3.Connection | None = None
+        self._open()
+
+    def _open(self) -> None:
+        try:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            conn = sqlite3.connect(str(self.path), timeout=5.0, check_same_thread=False)
+        except (OSError, sqlite3.Error) as exc:
+            raise StorageError(f"无法打开数据库 {self.path}：{exc}") from exc
+        try:
+            conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA journal_mode=WAL")
+            conn.execute("PRAGMA synchronous=NORMAL")
+            conn.execute("PRAGMA busy_timeout=5000")
+            conn.execute("PRAGMA foreign_keys=ON")
+            self._conn = conn
+            self._migrate()
+        except StorageError:
+            conn.close()
+            raise
+        except sqlite3.Error as exc:
+            conn.close()
+            raise StorageError(f"数据库初始化失败（{self.path}）：{exc}") from exc
+
+    def _migrate(self) -> None:
+        assert self._conn is not None
+        with self._conn:
+            self._conn.executescript(_SCHEMA_SQL)
+            row = self._conn.execute("SELECT value FROM meta WHERE key = 'schema_version'").fetchone()
+            if row is None:
+                self._conn.execute(
+                    "INSERT INTO meta (key, value, updated_at) VALUES ('schema_version', ?, ?)",
+                    (json.dumps(SCHEMA_VERSION), _now_ms()),
+                )
+            else:
+                try:
+                    version = int(json.loads(row["value"]))
+                except (TypeError, ValueError, json.JSONDecodeError):
+                    version = 0
+                if version > SCHEMA_VERSION:
+                    raise StorageError(f"数据库结构版本 {version} 高于当前程序支持的版本 {SCHEMA_VERSION}")
+
+    def close(self) -> None:
+        with self._lock:
+            if self._conn is not None:
+                try:
+                    self._conn.close()
+                finally:
+                    self._conn = None
+
+    @contextmanager
+    def reading(self) -> Iterator[sqlite3.Connection]:
+        """在持锁状态下提供只读查询连接，供统计分析模块使用。"""
+        with self._lock:
+            if self._conn is None:
+                raise StorageError("数据库已关闭")
+            yield self._conn
+
+    def ping(self) -> bool:
+        with self.reading() as conn:
+            conn.execute("SELECT 1").fetchone()
+        return True
+
+    # ------------------------------------------------------------------
+    # 连接记录写入
+    # ------------------------------------------------------------------
+
+    def sync_snapshot(self, observed: Iterable[ObservedConnection], now_ms: int) -> SyncResult:
+        """写入一次完整快照：新增/更新仍活跃的连接，并把消失的连接标记为已结束。"""
+        snapshot: dict[str, ObservedConnection] = {}
+        for item in observed:
+            if item.id and (item.upload_bytes + item.download_bytes) > 0:
+                snapshot[item.id] = item
+        items = list(snapshot.values())
+        now_ms = int(now_ms)
+        with self._lock:
+            if self._conn is None:
+                raise StorageError("数据库已关闭")
+            conn = self._conn
+            try:
+                with conn:
+                    before = int(conn.execute("SELECT COUNT(*) FROM connections").fetchone()[0])
+                    rows = [
+                        (
+                            item.id,
+                            int(item.started_at),
+                            now_ms,
+                            int(item.last_seen_at),
+                            item.app,
+                            item.site,
+                            item.proxy_node,
+                            item.proxy_group,
+                            item.subscription,
+                            item.network,
+                            item.connection_type,
+                            item.rule,
+                            json.dumps(list(item.chains), ensure_ascii=False),
+                            int(item.upload_bytes),
+                            int(item.download_bytes),
+                            now_ms,
+                        )
+                        for item in items
+                    ]
+                    if rows:
+                        conn.executemany(_UPSERT_SQL, rows)
+                    observed_ids = set(snapshot)
+                    active_rows = conn.execute("SELECT id FROM connections WHERE active = 1").fetchall()
+                    closed_ids = [row["id"] for row in active_rows if row["id"] not in observed_ids]
+                    if closed_ids:
+                        conn.executemany(
+                            "UPDATE connections SET active = 0, ended_at = last_seen_at, updated_at = ? "
+                            "WHERE id = ? AND active = 1",
+                            [(now_ms, cid) for cid in closed_ids],
+                        )
+                    after = int(conn.execute("SELECT COUNT(*) FROM connections").fetchone()[0])
+            except sqlite3.Error as exc:
+                raise StorageError(f"写入连接记录失败：{exc}") from exc
+        return SyncResult(observed=len(items), inserted=after - before, closed=len(closed_ids))
+
+    def close_stale_active(self, now_ms: int | None = None) -> int:
+        """把所有仍标记为 active 的记录置为已结束（用于启动恢复/采集器干净退出）。"""
+        now_ms = _now_ms() if now_ms is None else int(now_ms)
+        with self._lock:
+            if self._conn is None:
+                raise StorageError("数据库已关闭")
+            try:
+                with self._conn:
+                    cursor = self._conn.execute(
+                        "UPDATE connections SET active = 0, ended_at = last_seen_at, updated_at = ? WHERE active = 1",
+                        (now_ms,),
+                    )
+                    return int(cursor.rowcount)
+            except sqlite3.Error as exc:
+                raise StorageError(f"更新连接状态失败：{exc}") from exc
+
+    def prune(self, retention_days: int, now_ms: int | None = None) -> int:
+        """清理超过保留期且已结束的记录。retention_days<=0 表示不清理。"""
+        if retention_days <= 0:
+            return 0
+        now_ms = _now_ms() if now_ms is None else int(now_ms)
+        cutoff = now_ms - int(retention_days) * 86_400_000
+        with self._lock:
+            if self._conn is None:
+                raise StorageError("数据库已关闭")
+            try:
+                with self._conn:
+                    cursor = self._conn.execute(
+                        "DELETE FROM connections WHERE active = 0 AND last_seen_at < ?", (cutoff,)
+                    )
+                    self._conn.execute("DELETE FROM guard_events WHERE at_ms < ?", (cutoff,))
+                    return int(cursor.rowcount)
+            except sqlite3.Error as exc:
+                raise StorageError(f"清理历史记录失败：{exc}") from exc
+
+    # ------------------------------------------------------------------
+    # 运行状态 meta
+    # ------------------------------------------------------------------
+
+    def set_meta_many(self, values: dict[str, Any], now_ms: int | None = None) -> None:
+        now_ms = _now_ms() if now_ms is None else int(now_ms)
+        rows = [(str(k), json.dumps(v, ensure_ascii=False), now_ms) for k, v in values.items()]
+        if not rows:
+            return
+        with self._lock:
+            if self._conn is None:
+                raise StorageError("数据库已关闭")
+            try:
+                with self._conn:
+                    self._conn.executemany(
+                        "INSERT INTO meta (key, value, updated_at) VALUES (?, ?, ?) "
+                        "ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+                        rows,
+                    )
+            except sqlite3.Error as exc:
+                raise StorageError(f"写入运行状态失败：{exc}") from exc
+
+    def set_meta(self, key: str, value: Any, now_ms: int | None = None) -> None:
+        self.set_meta_many({key: value}, now_ms=now_ms)
+
+    def get_meta(self, key: str, default: Any = None) -> Any:
+        with self.reading() as conn:
+            row = conn.execute("SELECT value FROM meta WHERE key = ?", (key,)).fetchone()
+        if row is None:
+            return default
+        try:
+            return json.loads(row["value"])
+        except (TypeError, json.JSONDecodeError):
+            return default
+
+    def get_all_meta(self) -> dict[str, Any]:
+        with self.reading() as conn:
+            rows = conn.execute("SELECT key, value FROM meta").fetchall()
+        result: dict[str, Any] = {}
+        for row in rows:
+            try:
+                result[row["key"]] = json.loads(row["value"])
+            except (TypeError, json.JSONDecodeError):
+                continue
+        return result
+
+    # ------------------------------------------------------------------
+    # 代理守护事件
+    # ------------------------------------------------------------------
+
+    def add_guard_event(
+        self,
+        kind: str,
+        ok: bool,
+        code: str,
+        message: str,
+        detail: dict[str, Any] | None = None,
+        now_ms: int | None = None,
+    ) -> int:
+        """记录一次代理守护操作（仅动作类型、结果与节点等元数据，不含敏感信息）。"""
+        at_ms = _now_ms() if now_ms is None else int(now_ms)
+        try:
+            detail_json = json.dumps(detail or {}, ensure_ascii=False, sort_keys=True)
+        except (TypeError, ValueError):
+            detail_json = "{}"
+        with self._lock:
+            if self._conn is None:
+                raise StorageError("数据库已关闭")
+            try:
+                with self._conn:
+                    cursor = self._conn.execute(
+                        "INSERT INTO guard_events (at_ms, kind, ok, code, message, detail_json) "
+                        "VALUES (?, ?, ?, ?, ?, ?)",
+                        (at_ms, str(kind), 1 if ok else 0, str(code or ""), str(message), detail_json),
+                    )
+                    return int(cursor.lastrowid)
+            except sqlite3.Error as exc:
+                raise StorageError(f"写入代理守护记录失败：{exc}") from exc
+
+    def recent_guard_events(self, limit: int = 10) -> list[dict[str, Any]]:
+        """返回最近的代理守护事件（新 → 旧）。"""
+        size = max(1, min(100, int(limit)))
+        with self.reading() as conn:
+            rows = conn.execute(
+                "SELECT id, at_ms, kind, ok, code, message, detail_json FROM guard_events "
+                "ORDER BY id DESC LIMIT ?",
+                (size,),
+            ).fetchall()
+        events: list[dict[str, Any]] = []
+        for row in rows:
+            try:
+                detail = json.loads(row["detail_json"]) if row["detail_json"] else {}
+            except (TypeError, json.JSONDecodeError):
+                detail = {}
+            if not isinstance(detail, dict):
+                detail = {}
+            events.append(
+                {
+                    "id": int(row["id"]),
+                    "at_ms": int(row["at_ms"]),
+                    "kind": str(row["kind"]),
+                    "ok": bool(row["ok"]),
+                    "code": str(row["code"] or ""),
+                    "message": str(row["message"]),
+                    "detail": detail,
+                }
+            )
+        return events
+
+    # ------------------------------------------------------------------
+    # 概览
+    # ------------------------------------------------------------------
+
+    def traffic_totals(self) -> tuple[int, int]:
+        """全库累计上传/下载字节（只增不减，用于计算实时速率）。"""
+        with self.reading() as conn:
+            row = conn.execute(
+                "SELECT COALESCE(SUM(upload_bytes), 0) AS upload, "
+                "COALESCE(SUM(download_bytes), 0) AS download FROM connections"
+            ).fetchone()
+        return int(row["upload"]), int(row["download"])
+
+    def stats(self) -> StorageStats:
+        with self.reading() as conn:
+            row = conn.execute(
+                "SELECT COUNT(*) AS total, COALESCE(SUM(active), 0) AS active, "
+                "MIN(started_at) AS earliest, MAX(started_at) AS latest FROM connections"
+            ).fetchone()
+        try:
+            file_size = self.path.stat().st_size
+        except OSError:
+            file_size = 0
+        return StorageStats(
+            total_connections=int(row["total"]),
+            active_connections=int(row["active"]),
+            earliest_started_at=int(row["earliest"]) if row["earliest"] is not None else None,
+            latest_started_at=int(row["latest"]) if row["latest"] is not None else None,
+            file_size=file_size,
+        )

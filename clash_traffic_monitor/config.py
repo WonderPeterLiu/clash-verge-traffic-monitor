@@ -1,0 +1,527 @@
+"""Clash Verge 配置发现、控制接口候选生成与应用设置加载。
+
+设计原则：
+- 只从本机 Clash Verge 配置目录读取必要信息（控制接口、secret、订阅文件）。
+- secret 仅保存在内存中，不写入日志、状态接口或数据库。
+- 同时兼容 Clash Verge Rev 的服务模式（Unix 套接字）与普通外部控制端口。
+"""
+from __future__ import annotations
+
+import json
+import logging
+import os
+import sys
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+import yaml
+
+logger = logging.getLogger(__name__)
+
+__version__ = "1.0.0"
+
+APP_ID = "clash-verge-traffic-monitor"
+CLASH_RUNTIME_FILES = ("clash-verge.yaml", "config.yaml")
+CONFIG_FILE_KEYS = {
+    "clash_dir",
+    "controller",
+    "poll_interval",
+    "retention_days",
+    "web_host",
+    "web_port",
+    "process_matching",
+    "db_path",
+    "guard",
+}
+
+# 代理守护（手动/只读监测）默认设置；可通过 config.json 的 guard 块覆盖。
+GUARD_DEFAULTS: dict[str, Any] = {
+    "enabled": True,
+    "interval": 30.0,
+    "online_probe": True,
+    "test_url": "https://www.gstatic.com/generate_204",
+    "latency_threshold_ms": 3000,
+    "probe_timeout_ms": 5000,
+    "selector_group": "",
+    "app_path": "",
+    "mixed_port": 0,
+}
+
+
+class ConfigError(RuntimeError):
+    """配置缺失或格式不合法。"""
+
+
+@dataclass(frozen=True)
+class ClashEndpoint:
+    """一个可供探测的 Clash 控制接口。"""
+
+    kind: str  # "unix" | "http"
+    address: str  # 套接字路径或完整 URL
+    secret: str = field(default="", repr=False)
+
+    @property
+    def display(self) -> str:
+        if self.kind == "unix":
+            return f"unix://{self.address}"
+        return self.address
+
+
+@dataclass
+class MonitorSettings:
+    """合并 CLI / 环境变量 / 配置文件 / 默认值后的运行设置。"""
+
+    data_dir: Path
+    db_path: Path
+    clash_dir: Path | None = None
+    poll_interval: float = 1.0
+    retention_days: int = 90
+    web_host: str = "127.0.0.1"
+    web_port: int = 8787
+    process_matching: bool = True
+    explicit_controller: str | None = None
+    explicit_secret: str | None = field(default=None, repr=False)
+    config_path: Path | None = None
+    guard: dict[str, Any] = field(default_factory=dict)
+
+
+# ---------------------------------------------------------------------------
+# 路径与默认值
+# ---------------------------------------------------------------------------
+
+
+def env_value(name: str) -> str | None:
+    value = os.environ.get(name)
+    if value is None:
+        return None
+    value = value.strip()
+    return value or None
+
+
+def default_data_dir() -> Path:
+    override = env_value("CVTM_DATA_DIR")
+    if override:
+        return Path(override).expanduser()
+    if sys.platform == "darwin":
+        return Path.home() / "Library" / "Application Support" / APP_ID
+    if os.name == "nt":
+        base = env_value("LOCALAPPDATA") or env_value("APPDATA")
+        if base:
+            return Path(base) / APP_ID
+        return Path.home() / "AppData" / "Local" / APP_ID
+    base = env_value("XDG_DATA_HOME") or str(Path.home() / ".local" / "share")
+    return Path(base) / APP_ID
+
+
+def candidate_clash_dirs() -> list[Path]:
+    """按优先级列出 Clash Verge 的可能配置目录。"""
+    home = Path.home()
+    dirs: list[Path] = []
+    if sys.platform == "darwin":
+        support = home / "Library" / "Application Support"
+        dirs += [
+            support / "io.github.clash-verge-rev.clash-verge-rev",
+            support / "io.github.clash-verge-rev.clash-verge",
+            support / "clash-verge-rev",
+            support / "clash-verge",
+        ]
+    elif os.name == "nt":
+        appdata = env_value("APPDATA")
+        local = env_value("LOCALAPPDATA")
+        for base in (appdata, local):
+            if base:
+                dirs += [
+                    Path(base) / "io.github.clash-verge-rev.clash-verge-rev",
+                    Path(base) / "io.github.clash-verge-rev.clash-verge",
+                    Path(base) / "clash-verge",
+                ]
+    else:
+        xdg_data = env_value("XDG_DATA_HOME") or str(home / ".local" / "share")
+        xdg_config = env_value("XDG_CONFIG_HOME") or str(home / ".config")
+        dirs += [
+            Path(xdg_data) / "io.github.clash-verge-rev.clash-verge-rev",
+            Path(xdg_config) / "io.github.clash-verge-rev.clash-verge-rev",
+            Path(xdg_config) / "clash-verge",
+            Path(xdg_data) / "clash-verge",
+        ]
+    # 去重并保持顺序
+    seen: set[str] = set()
+    unique: list[Path] = []
+    for path in dirs:
+        key = str(path)
+        if key not in seen:
+            seen.add(key)
+            unique.append(path)
+    return unique
+
+
+def _looks_like_clash_dir(path: Path) -> bool:
+    if not path.is_dir():
+        return False
+    return any((path / name).is_file() for name in ("clash-verge.yaml", "config.yaml", "profiles.yaml"))
+
+
+def detect_clash_dir(explicit: str | Path | None = None) -> Path | None:
+    """定位 Clash Verge 配置目录。显式指定但不存在时抛出 ConfigError。"""
+    if explicit is not None and str(explicit).strip():
+        path = Path(explicit).expanduser()
+        if not path.exists():
+            raise ConfigError(f"Clash Verge 配置目录不存在：{path}")
+        if not path.is_dir():
+            raise ConfigError(f"Clash Verge 配置路径不是目录：{path}")
+        if not _looks_like_clash_dir(path):
+            raise ConfigError(f"目录中未找到 clash-verge.yaml / config.yaml / profiles.yaml：{path}")
+        return path.resolve()
+    env_dir = env_value("CVTM_CLASH_DIR")
+    if env_dir:
+        return detect_clash_dir(env_dir)
+    for candidate in candidate_clash_dirs():
+        if _looks_like_clash_dir(candidate):
+            return candidate.resolve()
+    return None
+
+
+# ---------------------------------------------------------------------------
+# 应用配置文件
+# ---------------------------------------------------------------------------
+
+
+def _validate_app_config(raw: Any, config_path: Path) -> dict[str, Any]:
+    if raw is None:
+        return {}
+    if not isinstance(raw, dict):
+        raise ConfigError(f"配置文件顶层必须是 JSON 对象：{config_path}")
+    unknown = sorted(set(raw) - CONFIG_FILE_KEYS)
+    if unknown:
+        raise ConfigError(f"配置文件包含未知配置项 {', '.join(unknown)}：{config_path}")
+    result: dict[str, Any] = {}
+    for key, value in raw.items():
+        if value is None:
+            continue
+        if key in ("clash_dir", "controller", "web_host"):
+            if not isinstance(value, str) or not value.strip():
+                raise ConfigError(f"配置项 {key} 必须是非空字符串：{config_path}")
+            if key in ("clash_dir",) and not Path(value).expanduser().is_absolute():
+                value = str((config_path.parent / value).resolve())
+            result[key] = value.strip() if key != "clash_dir" else value
+        elif key == "db_path":
+            if not isinstance(value, str) or not value.strip():
+                raise ConfigError(f"配置项 db_path 必须是非空字符串：{config_path}")
+            path = Path(value).expanduser()
+            if not path.is_absolute():
+                path = (config_path.parent / path).resolve()
+            result[key] = str(path)
+        elif key == "poll_interval":
+            if isinstance(value, bool) or not isinstance(value, (int, float)):
+                raise ConfigError(f"配置项 poll_interval 必须是数字：{config_path}")
+            result[key] = float(value)
+        elif key == "retention_days":
+            if isinstance(value, bool) or not isinstance(value, int):
+                raise ConfigError(f"配置项 retention_days 必须是整数：{config_path}")
+            result[key] = value
+        elif key == "web_port":
+            if isinstance(value, bool) or not isinstance(value, int):
+                raise ConfigError(f"配置项 web_port 必须是整数：{config_path}")
+            result[key] = value
+        elif key == "process_matching":
+            if not isinstance(value, bool):
+                raise ConfigError(f"配置项 process_matching 必须是布尔值：{config_path}")
+            result[key] = value
+        elif key == "guard":
+            result[key] = _validate_guard_config(value, config_path)
+    return result
+
+
+def _validate_guard_config(raw: Any, config_path: Path) -> dict[str, Any]:
+    """校验 config.json 的 guard 配置块（仅接受已知字段与合法范围）。"""
+    if not isinstance(raw, dict):
+        raise ConfigError(f"配置项 guard 必须是 JSON 对象：{config_path}")
+    unknown = sorted(set(raw) - set(GUARD_DEFAULTS))
+    if unknown:
+        raise ConfigError(f"配置项 guard 包含未知字段 {', '.join(unknown)}：{config_path}")
+    result: dict[str, Any] = {}
+    for key, value in raw.items():
+        if value is None:
+            continue
+        if key in ("enabled", "online_probe"):
+            if not isinstance(value, bool):
+                raise ConfigError(f"配置项 guard.{key} 必须是布尔值：{config_path}")
+            result[key] = value
+        elif key == "interval":
+            if isinstance(value, bool) or not isinstance(value, (int, float)):
+                raise ConfigError(f"配置项 guard.interval 必须是数字：{config_path}")
+            if not 5 <= float(value) <= 600:
+                raise ConfigError(f"配置项 guard.interval 必须在 5 到 600 秒之间：{config_path}")
+            result[key] = float(value)
+        elif key in ("latency_threshold_ms", "probe_timeout_ms", "mixed_port"):
+            if isinstance(value, bool) or not isinstance(value, int):
+                raise ConfigError(f"配置项 guard.{key} 必须是整数：{config_path}")
+            limits = {
+                "latency_threshold_ms": (100, 60000),
+                "probe_timeout_ms": (500, 30000),
+                "mixed_port": (0, 65535),
+            }[key]
+            if not limits[0] <= value <= limits[1]:
+                raise ConfigError(
+                    f"配置项 guard.{key} 必须在 {limits[0]} 到 {limits[1]} 之间：{config_path}"
+                )
+            result[key] = value
+        elif key == "test_url":
+            if not isinstance(value, str) or not value.strip().startswith(("http://", "https://")):
+                raise ConfigError(f"配置项 guard.test_url 必须是 http(s) 地址：{config_path}")
+            result[key] = value.strip()
+        elif key in ("selector_group", "app_path"):
+            if not isinstance(value, str):
+                raise ConfigError(f"配置项 guard.{key} 必须是字符串：{config_path}")
+            result[key] = value.strip()
+    return result
+
+
+def load_app_config(config_path: Path | None, *, must_exist: bool = False) -> dict[str, Any]:
+    """读取 JSON 应用配置；默认路径不存在时返回空配置。"""
+    if config_path is None:
+        return {}
+    path = Path(config_path).expanduser()
+    if not path.exists():
+        if must_exist:
+            raise ConfigError(f"应用配置文件不存在：{path}")
+        return {}
+    try:
+        text = path.read_text(encoding="utf-8")
+    except OSError as exc:
+        raise ConfigError(f"无法读取应用配置文件 {path}：{exc}") from exc
+    try:
+        raw = json.loads(text) if text.strip() else {}
+    except json.JSONDecodeError as exc:
+        raise ConfigError(f"应用配置文件不是合法 JSON（第 {exc.lineno} 行）：{path}") from exc
+    return _validate_app_config(raw, path.resolve())
+
+
+def resolve_settings(args: Any | None = None) -> MonitorSettings:
+    """合并配置来源，优先级：CLI > 环境变量 > 应用配置 > 默认值。"""
+    get = (lambda name: getattr(args, name, None)) if args is not None else (lambda _name: None)
+
+    data_dir = default_data_dir().expanduser()
+    explicit_config = get("config") or env_value("CVTM_CONFIG")
+    if explicit_config:
+        config_path: Path | None = Path(explicit_config).expanduser()
+        if not config_path.is_absolute():
+            config_path = (Path.cwd() / config_path).resolve()
+    else:
+        candidate = data_dir / "config.json"
+        config_path = candidate if candidate.exists() else None
+    file_cfg = load_app_config(config_path, must_exist=bool(explicit_config))
+
+    clash_dir: Path | None
+    clash_explicit = get("clash_dir") or env_value("CVTM_CLASH_DIR") or file_cfg.get("clash_dir")
+    try:
+        clash_dir = detect_clash_dir(clash_explicit)
+    except ConfigError:
+        raise
+    if clash_dir is None:
+        clash_dir = None  # 数据导出/仅看板命令可在没有 Clash 的机器上运行
+
+    controller = get("controller") or env_value("CVTM_CONTROLLER") or file_cfg.get("controller")
+    secret = env_value("CVTM_SECRET")
+
+    db_raw = get("db") or file_cfg.get("db_path")
+    db_path = Path(db_raw).expanduser() if db_raw else data_dir / "traffic.db"
+    if not db_path.is_absolute():
+        db_path = (Path.cwd() / db_path).resolve()
+
+    poll_interval = get("interval") if get("interval") is not None else file_cfg.get("poll_interval", 1.0)
+    retention_days = get("retention_days") if get("retention_days") is not None else file_cfg.get("retention_days", 90)
+    web_host = get("host") or file_cfg.get("web_host") or "127.0.0.1"
+    web_port = get("port") if get("port") is not None else file_cfg.get("web_port", 8787)
+    process_matching = (
+        get("process_matching") if get("process_matching") is not None else file_cfg.get("process_matching", True)
+    )
+
+    try:
+        poll_interval = float(poll_interval)
+        retention_days = int(retention_days)
+        web_port = int(web_port)
+    except (TypeError, ValueError) as exc:
+        raise ConfigError("poll_interval / retention_days / web_port 类型不合法") from exc
+
+    if not 0.2 <= poll_interval <= 60:
+        raise ConfigError("poll_interval 必须在 0.2 到 60 秒之间")
+    if retention_days < 0:
+        raise ConfigError("retention_days 不能为负数（0 表示不自动清理）")
+    if not 1 <= web_port <= 65535:
+        raise ConfigError("web_port 必须在 1 到 65535 之间")
+    if not isinstance(web_host, str) or not web_host.strip():
+        raise ConfigError("web_host 不能为空")
+    if not isinstance(process_matching, bool):
+        raise ConfigError("process_matching 必须是布尔值")
+
+    guard = dict(GUARD_DEFAULTS)
+    guard.update(file_cfg.get("guard") or {})
+
+    return MonitorSettings(
+        data_dir=data_dir,
+        db_path=db_path,
+        clash_dir=clash_dir,
+        poll_interval=poll_interval,
+        retention_days=retention_days,
+        web_host=web_host.strip(),
+        web_port=web_port,
+        process_matching=process_matching,
+        explicit_controller=str(controller).strip() if controller else None,
+        explicit_secret=secret,
+        config_path=config_path,
+        guard=guard,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Clash Verge 配置读取
+# ---------------------------------------------------------------------------
+
+
+def load_yaml_file(path: Path) -> Any:
+    try:
+        text = path.read_text(encoding="utf-8")
+    except OSError as exc:
+        raise ConfigError(f"无法读取 YAML 文件 {path}：{exc}") from exc
+    try:
+        return yaml.safe_load(text)
+    except yaml.YAMLError as exc:
+        raise ConfigError(f"YAML 解析失败：{path}") from exc
+
+
+def read_runtime_configs(clash_dir: Path) -> dict[str, dict[str, Any]]:
+    """读取运行配置候选文件；单个文件损坏时跳过并记录警告。"""
+    configs: dict[str, dict[str, Any]] = {}
+    for name in CLASH_RUNTIME_FILES:
+        path = clash_dir / name
+        if not path.is_file():
+            continue
+        try:
+            data = load_yaml_file(path)
+        except ConfigError as exc:
+            logger.warning("%s，已跳过该文件", exc)
+            continue
+        if isinstance(data, dict):
+            configs[name] = data
+        elif data is not None:
+            logger.warning("运行配置 %s 顶层不是映射，已跳过", path)
+    return configs
+
+
+def normalize_controller(value: Any) -> str | None:
+    """把 external-controller 配置规范化为 URL，便于本机客户端访问。"""
+    if value is None:
+        return None
+    text = str(value).strip().strip("'\"")
+    if not text:
+        return None
+    if not text.startswith("unix://"):
+        text = text.rstrip("/")
+        if not text:
+            return None
+    if text.startswith("unix://"):
+        path = text[len("unix://") :]
+        return f"unix://{path}" if path else None
+    if text.startswith(("http://", "https://")):
+        return text.rstrip("/")
+    text = text.lstrip("/")
+    if text.startswith(":"):
+        text = "127.0.0.1" + text
+    if ":" not in text:
+        return f"http://{text}"
+    host, port = text.rsplit(":", 1)
+    host = host.strip().strip("[]")
+    if host in ("", "*", "0.0.0.0", "::"):
+        host = "127.0.0.1"
+    if ":" in host and not host.startswith("["):
+        host = f"[{host}]"
+    return f"http://{host}:{port}"
+
+
+def _read_secret(configs: dict[str, dict[str, Any]]) -> str:
+    for name in CLASH_RUNTIME_FILES:
+        cfg = configs.get(name)
+        if cfg and cfg.get("secret") is not None:
+            secret = str(cfg.get("secret")).strip()
+            if secret:
+                return secret
+    return ""
+
+
+def _service_socket_candidates() -> list[Path]:
+    if os.name != "posix" or not hasattr(os, "getuid"):
+        return []
+    uid = os.getuid()
+    result: list[Path] = []
+    for root in ("/var/run/clash-verge-service", "/run/clash-verge-service"):
+        path = Path(root) / "users" / str(uid) / "verge-mihomo.sock"
+        if path.exists() and path not in result:
+            result.append(path)
+    return result
+
+
+def discover_endpoints(
+    clash_dir: Path,
+    explicit_controller: str | None = None,
+    explicit_secret: str | None = None,
+) -> list[ClashEndpoint]:
+    """生成按优先级排列的控制接口候选。
+
+    顺序：显式 controller > 服务模式 Unix 套接字 > 配置中的 Unix 套接字 > 配置中的 TCP 控制器。
+    """
+    configs = read_runtime_configs(clash_dir)
+    if explicit_secret is not None and explicit_secret != "":
+        secret = explicit_secret
+    else:
+        secret = _read_secret(configs)
+
+    if explicit_controller:
+        controller = normalize_controller(explicit_controller)
+        if not controller:
+            raise ConfigError("controller 地址为空或格式不合法")
+        if controller.startswith("unix://"):
+            return [ClashEndpoint("unix", controller[len("unix://") :], secret)]
+        return [ClashEndpoint("http", controller, secret)]
+
+    endpoints: list[ClashEndpoint] = []
+    seen: set[tuple[str, str]] = set()
+
+    def add(kind: str, address: str) -> None:
+        key = (kind, address)
+        if key not in seen:
+            seen.add(key)
+            endpoints.append(ClashEndpoint(kind, address, secret))
+
+    for sock in _service_socket_candidates():
+        add("unix", str(sock))
+
+    # 兼容 unix:///path 写在外层配置中的情况
+    for name in CLASH_RUNTIME_FILES:
+        cfg = configs.get(name) or {}
+        raw = cfg.get("external-controller-unix")
+        if isinstance(raw, str):
+            raw = raw.strip()
+            if raw.startswith("unix://"):
+                raw = raw[len("unix://") :]
+            if raw:
+                path = Path(raw).expanduser()
+                if path.exists():
+                    add("unix", str(path))
+
+    for name in CLASH_RUNTIME_FILES:
+        cfg = configs.get(name) or {}
+        url = normalize_controller(cfg.get("external-controller"))
+        if url and not url.startswith("unix://"):
+            add("http", url)
+
+    return endpoints
+
+
+def controller_source_hint(clash_dir: Path) -> str:
+    """用于 doctor 输出：说明是否检测到服务模式套接字。"""
+    sockets = _service_socket_candidates()
+    if sockets:
+        return "Clash Verge 服务模式（Unix 套接字）"
+    return "Clash Verge 普通模式 / 外部控制端口"
