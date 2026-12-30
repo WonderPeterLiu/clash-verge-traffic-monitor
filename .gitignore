@@ -1,0 +1,30 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.coverage
+htmlcov/
+
+# 本地虚拟环境
+.venv/
+.appenv/
+
+# 打包产物
+build/
+dist/
+
+# 运行期数据
+*.db
+*.db-wal
+*.db-shm
+*.log
+
+# 由 packaging/build_icons.py 生成的图标产物（不纳入版本控制）
+clash_traffic_monitor/static/app.icns
+clash_traffic_monitor/static/menubar.png
+clash_traffic_monitor/static/menubar@2x.png
+packaging/icons/
+
+# 系统文件
+.DS_Store

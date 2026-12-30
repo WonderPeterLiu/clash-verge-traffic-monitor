@@ -1,0 +1,48 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "clash-verge-traffic-monitor"
+version = "1.0.0"
+description = "基于 Clash Verge / Mihomo 的本机 VPN 流量监控：按订阅、代理节点、网站与应用统计上传/下载流量，仅记录连接元数据"
+readme = "README.md"
+requires-python = ">=3.10"
+authors = [{ name = "WonderPeterLiu" }]
+license = { text = "MIT" }
+dependencies = [
+    "PyYAML>=6.0",
+]
+
+[project.urls]
+Homepage = "https://github.com/WonderPeterLiu/clash-verge-traffic-monitor"
+Repository = "https://github.com/WonderPeterLiu/clash-verge-traffic-monitor"
+Issues = "https://github.com/WonderPeterLiu/clash-verge-traffic-monitor/issues"
+Changelog = "https://github.com/WonderPeterLiu/clash-verge-traffic-monitor/blob/main/CHANGELOG.md"
+
+[project.optional-dependencies]
+app = [
+    "pyobjc-framework-Cocoa>=10.0; sys_platform == 'darwin'",
+    "pyobjc-framework-WebKit>=10.0; sys_platform == 'darwin'",
+]
+keywords = ["clash", "clash-verge", "mihomo", "traffic-monitor", "privacy"]
+classifiers = [
+    "Environment :: Console",
+    "Intended Audience :: End Users/Desktop",
+    "Operating System :: MacOS",
+    "Operating System :: Microsoft :: Windows",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "License :: OSI Approved :: MIT License",
+    "Topic :: Internet :: Proxy Servers",
+    "Topic :: System :: Monitoring",
+]
+
+[project.scripts]
+clash-traffic-monitor = "clash_traffic_monitor.cli:main"
+
+[tool.setuptools]
+packages = ["clash_traffic_monitor"]
+
+[tool.setuptools.package-data]
+clash_traffic_monitor = ["static/*.html", "static/*.png", "static/*.icns"]
