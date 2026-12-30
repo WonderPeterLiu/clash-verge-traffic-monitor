@@ -1,0 +1,37 @@
+#!/usr/bin/env bash
+# 重新打包 macOS 菜单栏应用（需要 .appenv 中已安装 PyInstaller 与 PyObjC）。
+# 用法：PYTHON=.appenv/bin/python packaging/build_app.sh
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+PYTHON="${PYTHON:-.appenv/bin/python}"
+APP_NAME="Clash 流量监控"
+VERSION="1.0.0"
+ARCH="$(uname -m)"
+APP="dist/${APP_NAME}.app"
+ZIP="dist/${APP_NAME}-${VERSION}-macOS-${ARCH}.zip"
+
+if [ ! -x "${PYTHON}" ]; then
+  echo "找不到 Python 环境：${PYTHON}（先用 uv venv .appenv && uv pip install --python .appenv/bin/python PyYAML pyobjc-framework-Cocoa pyobjc-framework-WebKit pyinstaller）" >&2
+  exit 1
+fi
+
+if [ ! -f "clash_traffic_monitor/static/app.icns" ]; then
+  echo "缺少图标文件，请先运行：python3 packaging/build_icons.py（需要 Pillow 与 numpy）" >&2
+  exit 1
+fi
+
+"${PYTHON}" -m PyInstaller --noconfirm --clean packaging/menubar.spec
+
+# BUNDLE 组装完成后，PyInstaller 会在 dist/ 下留下未打包的 onedir 目录，清理掉
+rm -rf "dist/clash-traffic-monitor-app" "${ZIP}"
+
+# ad-hoc 签名并校验
+codesign --force --deep --sign - "${APP}"
+codesign --verify --deep --strict --verbose=2 "${APP}"
+
+# 用 ditto 打包 zip，保留符号链接、扩展属性与签名信息
+ditto -c -k --sequesterRsrc --keepParent "${APP}" "${ZIP}"
+
+echo "已生成应用：${APP}"
+echo "已生成压缩包：${ZIP}"
