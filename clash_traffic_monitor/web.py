@@ -1,0 +1,469 @@
+"""本地 Web 服务：静态看板 + 只读 JSON/CSV API。
+
+默认只监听 127.0.0.1；所有接口只读，不提供修改 Clash 配置或删除数据的入口。
+"""
+from __future__ import annotations
+
+import hmac
+import json
+import logging
+import secrets
+import sqlite3
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any
+from urllib.parse import parse_qs, urlsplit
+
+from .analytics import Analytics, AnalyticsError, local_timezone, parse_limit, resolve_filters
+from .config import GUARD_DEFAULTS, MonitorSettings, __version__
+from .guard import GuardError, default_proxy_status
+from .storage import Storage, StorageError
+
+logger = logging.getLogger(__name__)
+
+CSP = (
+    "default-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'; "
+    "img-src 'self' data:; style-src 'self' 'unsafe-inline'; "
+    "script-src 'self' 'unsafe-inline'; connect-src 'self'"
+)
+STATIC_INDEX = Path(__file__).resolve().parent / "static" / "index.html"
+
+
+class WebServerError(RuntimeError):
+    """看板服务无法启动。"""
+
+
+def _now_ms() -> int:
+    return int(time.time() * 1000)
+
+
+def format_dashboard_url(host: str, port: int) -> str:
+    if host in ("0.0.0.0", "::", "*"):
+        host = "127.0.0.1"
+    if ":" in host and not host.startswith("["):
+        host = f"[{host}]"
+    return f"http://{host}:{port}/"
+
+
+def dashboard_url(settings: MonitorSettings) -> str:
+    return format_dashboard_url(settings.web_host, settings.web_port)
+
+
+def build_status(
+    storage: Storage, settings: MonitorSettings, now_ms_value: int | None = None
+) -> dict[str, Any]:
+    """汇总采集器心跳、Clash 连接、应用识别与存储状态，供看板显示。"""
+    now = _now_ms() if now_ms_value is None else int(now_ms_value)
+    meta = storage.get_all_meta()
+    stats = storage.stats()
+
+    started = meta.get("collector_started_at") if isinstance(meta.get("collector_started_at"), (int, float)) else None
+    last_poll = meta.get("last_poll_at") if isinstance(meta.get("last_poll_at"), (int, float)) else None
+    stopped = meta.get("collector_stopped_at") if isinstance(meta.get("collector_stopped_at"), (int, float)) else None
+    interval_raw = meta.get("poll_interval")
+    try:
+        interval = float(interval_raw) if interval_raw is not None else float(settings.poll_interval)
+    except (TypeError, ValueError):
+        interval = float(settings.poll_interval)
+    stale_after = max(5000, int(interval * 1000 * 4))
+    anchors = [value for value in (started, last_poll) if value is not None]
+    anchor = max(anchors) if anchors else None
+    was_stopped = stopped is not None and (started is None or stopped >= started)
+    alive = bool(anchor is not None and not was_stopped and now - anchor <= stale_after)
+    clash_connected = bool(alive and meta.get("last_poll_ok"))
+
+    enabled = meta.get("process_matching_enabled", settings.process_matching)
+    enabled = bool(enabled) if isinstance(enabled, bool) else True
+    state = str(meta.get("process_matching_state") or "unknown")
+    mode = meta.get("process_mode")
+    mode = str(mode) if mode is not None else None
+
+    if not alive:
+        hint = "采集器未运行，当前展示的是历史数据。"
+    elif not enabled:
+        hint = "应用识别已关闭，新连接的应用将显示为“未知应用”。"
+    elif state == "enabled":
+        hint = "应用识别已开启（find-process-mode=always）。"
+    elif state == "patched":
+        hint = "应用识别已自动开启（find-process-mode=always）；开启前已存在的连接可能仍显示为“未知应用”。"
+    elif state == "off":
+        hint = "应用识别已关闭，新连接的应用将显示为“未知应用”。"
+    else:
+        hint = "未能确认应用识别状态。请检查 Clash 控制接口，或将 find-process-mode 设为 always。"
+
+    kind = meta.get("controller_kind") if alive else None
+    controller_label = "Unix 套接字" if kind == "unix" else ("HTTP 控制接口" if kind == "http" else "未连接")
+
+    def _rate(key: str) -> int:
+        if not (alive and clash_connected):
+            return 0
+        value = meta.get(key)
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            return 0
+        return max(0, int(value))
+
+    return {
+        "server_time": now,
+        "timezone": str(local_timezone()),
+        "monitor_version": __version__,
+        "rates": {
+            "upload_bps": _rate("upload_rate_bps"),
+            "download_bps": _rate("download_rate_bps"),
+        },
+        "collector": {
+            "alive": alive,
+            "clash_connected": clash_connected,
+            "started_at": started,
+            "last_poll_at": last_poll,
+            "last_success_at": meta.get("last_success_at"),
+            "last_error": meta.get("last_error"),
+            "last_error_at": meta.get("last_error_at"),
+            "consecutive_failures": int(meta.get("consecutive_failures") or 0) if alive else 0,
+            "poll_interval": interval,
+            "last_poll_ms": meta.get("last_poll_ms"),
+        },
+        "clash": {
+            "version": meta.get("clash_version"),
+            "controller_kind": kind,
+            "controller_label": controller_label,
+        },
+        "process_matching": {
+            "enabled": enabled,
+            "state": state,
+            "mode": mode,
+            "ok": bool(alive and enabled and state in ("enabled", "patched")),
+            "hint": hint,
+        },
+        "storage": {
+            "total_connections": stats.total_connections,
+            "active_connections": stats.active_connections,
+            "earliest_started_at": stats.earliest_started_at,
+            "latest_started_at": stats.latest_started_at,
+            "file_size": stats.file_size,
+            "db_path": str(storage.path),
+        },
+        "retention_days": meta.get("retention_days", settings.retention_days),
+    }
+
+
+def build_proxy_status(storage: Storage, guard: Any | None = None) -> dict[str, Any]:
+    """代理守护状态：守护运行时取实时快照；否则回退到 meta 中保存的上次结果。"""
+    if guard is not None:
+        try:
+            payload = guard.status(include_events=True)
+            if isinstance(payload, dict):
+                if "events" not in payload:
+                    payload["events"] = storage.recent_guard_events(5)
+                return payload
+        except Exception:  # noqa: BLE001
+            logger.exception("读取代理守护状态失败，回退到最近保存的状态")
+    stored = storage.get_meta("guard_status")
+    enabled = bool(GUARD_DEFAULTS["enabled"])
+    mixed_port = int(GUARD_DEFAULTS["mixed_port"] or 7897)
+    base = default_proxy_status(enabled, mixed_port)
+    if isinstance(stored, dict):
+        for key in base:
+            if key in stored and key not in ("running", "level", "summary", "hint", "action", "events"):
+                base[key] = stored[key]
+    base["running"] = False
+    base["level"] = "unknown"
+    base["summary"] = "代理守护未运行"
+    if isinstance(stored, dict) and stored.get("checked_at"):
+        base["hint"] = "代理守护仅在 run / app 模式下运行；以下为最近一次检测结果。"
+    base["action"] = None
+    events = storage.recent_guard_events(5)
+    base["events"] = events
+    if events:
+        base["last_action"] = events[0]
+    return base
+
+
+class MonitorHTTPServer(ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+    def __init__(
+        self,
+        server_address: tuple[str, int],
+        handler_cls: type[BaseHTTPRequestHandler],
+        *,
+        analytics: Analytics,
+        storage: Storage,
+        settings: MonitorSettings,
+        index_html: bytes,
+        guard: Any | None = None,
+        csrf_token: str | None = None,
+    ):
+        self.analytics = analytics
+        self.storage = storage
+        self.settings = settings
+        self.index_html = index_html
+        self.guard = guard
+        self.csrf_token = csrf_token or secrets.token_urlsafe(24)
+        super().__init__(server_address, handler_cls)
+
+
+class DashboardHandler(BaseHTTPRequestHandler):
+    server: MonitorHTTPServer
+    server_version = f"ClashTrafficMonitor/{__version__}"
+    sys_version = ""
+
+    def log_message(self, fmt: str, *args: Any) -> None:  # noqa: A003
+        logger.debug("web: " + fmt, *args)
+
+    # ------------------------------------------------------------------
+    # 响应辅助
+    # ------------------------------------------------------------------
+
+    def _send(
+        self,
+        status: int,
+        body: bytes,
+        content_type: str,
+        *,
+        cache_control: str = "no-store",
+        csp: bool = False,
+        extra_headers: dict[str, str] | None = None,
+    ) -> None:
+        self.send_response(status)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", cache_control)
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("X-Frame-Options", "DENY")
+        if csp:
+            self.send_header("Content-Security-Policy", CSP)
+        for key, value in (extra_headers or {}).items():
+            self.send_header(key, value)
+        self.end_headers()
+        if body:
+            self.wfile.write(body)
+
+    def _json(self, status: int, payload: Any) -> None:
+        body = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        self._send(status, body, "application/json; charset=utf-8")
+
+    @staticmethod
+    def _first(params: dict[str, list[str]], key: str) -> str | None:
+        values = params.get(key)
+        if not values:
+            return None
+        text = values[0].strip()
+        return text or None
+
+    def _filters(self, params: dict[str, list[str]]):
+        return resolve_filters(params, _now_ms(), self.server.analytics.tz)
+
+    # ------------------------------------------------------------------
+    # 路由
+    # ------------------------------------------------------------------
+
+    def do_GET(self) -> None:  # noqa: N802
+        parsed = urlsplit(self.path)
+        path = parsed.path
+        params = parse_qs(parsed.query, keep_blank_values=False)
+        try:
+            if path in ("/", "/index.html"):
+                html = self.server.index_html.replace(b"__CVTM_TOKEN__", self.server.csrf_token.encode("ascii"))
+                self._send(200, html, "text/html; charset=utf-8", csp=True)
+                return
+            if path == "/favicon.ico":
+                self._send(204, b"", "image/x-icon")
+                return
+            if path == "/api/status":
+                self._json(200, build_status(self.server.storage, self.server.settings))
+                return
+            if path == "/api/proxy/status":
+                self._json(200, build_proxy_status(self.server.storage, self.server.guard))
+                return
+            if path == "/api/options":
+                self._json(200, self.server.analytics.options())
+                return
+            if path == "/api/overview":
+                self._json(200, self.server.analytics.overview(self._filters(params)))
+                return
+            if path == "/api/trend":
+                interval = self._first(params, "interval") or "auto"
+                self._json(200, self.server.analytics.trend(self._filters(params), interval))
+                return
+            if path == "/api/rankings":
+                limit = parse_limit(self._first(params, "limit"), 10, 100)
+                self._json(200, self.server.analytics.rankings(self._filters(params), limit))
+                return
+            if path == "/api/details":
+                page = parse_limit(self._first(params, "page"), 1, 100_000_000, "page")
+                page_size = parse_limit(self._first(params, "page_size"), 25, 200, "page_size")
+                sort = self._first(params, "sort") or "time"
+                order = self._first(params, "order") or "desc"
+                self._json(
+                    200,
+                    self.server.analytics.details(self._filters(params), page, page_size, sort, order),
+                )
+                return
+            if path == "/api/export.csv":
+                sort = self._first(params, "sort") or "time"
+                order = self._first(params, "order") or "desc"
+                csv_text = self.server.analytics.export_csv(self._filters(params), sort, order)
+                body = ("\ufeff" + csv_text).encode("utf-8")
+                filename = time.strftime("clash-traffic-%Y%m%d-%H%M%S.csv")
+                self._send(
+                    200,
+                    body,
+                    "text/csv; charset=utf-8",
+                    extra_headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+                )
+                return
+            if path.startswith("/api/"):
+                self._json(404, {"error": "接口不存在"})
+                return
+            self._send(404, "未找到该页面".encode("utf-8"), "text/plain; charset=utf-8")
+        except AnalyticsError as exc:
+            self._json(400, {"error": str(exc)})
+        except StorageError as exc:
+            logger.error("读取本地数据失败：%s", exc)
+            self._json(503, {"error": "本地数据存储暂时不可用，请稍后重试"})
+        except sqlite3.Error as exc:
+            logger.error("数据库查询失败：%s", exc)
+            self._json(503, {"error": "本地数据存储暂时不可用，请稍后重试"})
+        except (BrokenPipeError, ConnectionResetError):
+            return
+        except Exception:  # noqa: BLE001
+            logger.exception("处理请求失败：%s", path)
+            try:
+                self._json(500, {"error": "服务器内部错误"})
+            except (BrokenPipeError, ConnectionResetError):
+                return
+
+    def _method_not_allowed(self) -> None:
+        self._send(
+            405,
+            json.dumps({"error": "只支持只读 GET 请求"}, ensure_ascii=False).encode("utf-8"),
+            "application/json; charset=utf-8",
+            extra_headers={"Allow": "GET"},
+        )
+
+    # ------------------------------------------------------------------
+    # 代理操作（唯一允许的写接口）
+    # ------------------------------------------------------------------
+
+    def _action_allowed_origins(self) -> set[str]:
+        port = int(self.server.server_address[1])
+        return {
+            f"http://127.0.0.1:{port}",
+            f"http://localhost:{port}",
+            f"http://[::1]:{port}",
+        }
+
+    def _read_json_body(self, limit: int = 4096) -> tuple[dict[str, Any] | None, int, str | None]:
+        length_text = self.headers.get("Content-Length")
+        try:
+            length = int(length_text or "")
+        except ValueError:
+            return None, 400, "缺少或无效的 Content-Length"
+        if length <= 0:
+            return None, 400, "请求体不能为空"
+        if length > limit:
+            return None, 413, "请求体过大"
+        raw = self.rfile.read(length)
+        try:
+            data = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            return None, 400, "请求体不是合法 JSON"
+        if not isinstance(data, dict):
+            return None, 400, "请求体必须是 JSON 对象"
+        return data, 200, None
+
+    def _handle_proxy_action(self) -> None:
+        token = self.headers.get("X-CVTM-Token") or ""
+        expected = self.server.csrf_token
+        if not token or not expected or not hmac.compare_digest(token, expected):
+            self._json(403, {"error": "请求校验失败：缺少或无效的 X-CVTM-Token"})
+            return
+        origin = self.headers.get("Origin")
+        if origin is not None and origin.strip() not in self._action_allowed_origins():
+            self._json(403, {"error": "请求来源不被允许"})
+            return
+        fetch_site = (self.headers.get("Sec-Fetch-Site") or "").strip().lower()
+        if fetch_site and fetch_site not in ("same-origin", "none"):
+            self._json(403, {"error": "请求来源不被允许"})
+            return
+        content_type = (self.headers.get("Content-Type") or "").split(";")[0].strip().lower()
+        if content_type != "application/json":
+            self._json(415, {"error": "Content-Type 必须为 application/json"})
+            return
+        data, status, error = self._read_json_body()
+        if data is None:
+            self._json(status, {"error": error or "请求体无效"})
+            return
+
+        guard = self.server.guard
+        if guard is None:
+            self._json(503, {"error": "代理守护未在运行，请使用 run 或 app 命令启动"})
+            return
+        action = str(data.get("action") or "").strip()
+        if action not in ("check", "ensure", "fix", "stop"):
+            self._json(400, {"error": "不支持的操作，仅支持 check / ensure / fix / stop"})
+            return
+        confirm = data.get("confirm") is True
+        try:
+            if action == "check":
+                guard.request_check()
+            else:
+                guard.start_action(action, confirm=confirm, source="web")
+        except GuardError as exc:
+            code = 409 if exc.code == "busy" else 400
+            self._json(code, {"error": str(exc), "code": exc.code})
+            return
+        self._json(202, {"accepted": True, "action": action})
+
+    def do_POST(self) -> None:  # noqa: N802
+        parsed = urlsplit(self.path)
+        if parsed.path != "/api/proxy/action":
+            self._method_not_allowed()
+            return
+        try:
+            self._handle_proxy_action()
+        except StorageError as exc:
+            logger.error("代理操作写入本地数据失败：%s", exc)
+            self._json(503, {"error": "本地数据存储暂时不可用，请稍后重试"})
+        except sqlite3.Error as exc:
+            logger.error("代理操作数据库错误：%s", exc)
+            self._json(503, {"error": "本地数据存储暂时不可用，请稍后重试"})
+        except (BrokenPipeError, ConnectionResetError):
+            return
+        except Exception:  # noqa: BLE001
+            logger.exception("处理代理操作请求失败")
+            try:
+                self._json(500, {"error": "服务器内部错误"})
+            except (BrokenPipeError, ConnectionResetError):
+                return
+
+    do_PUT = _method_not_allowed  # noqa: N815
+    do_PATCH = _method_not_allowed  # noqa: N815
+    do_DELETE = _method_not_allowed  # noqa: N815
+
+
+def create_server(settings: MonitorSettings, storage: Storage, guard: Any | None = None) -> MonitorHTTPServer:
+    """构建看板服务器（端口占用等错误转换为 WebServerError）。"""
+    try:
+        index_html = STATIC_INDEX.read_bytes()
+    except OSError as exc:
+        raise WebServerError(f"无法读取看板页面文件 {STATIC_INDEX}：{exc}") from exc
+    analytics = Analytics(storage)
+    try:
+        return MonitorHTTPServer(
+            (settings.web_host, settings.web_port),
+            DashboardHandler,
+            analytics=analytics,
+            storage=storage,
+            settings=settings,
+            index_html=index_html,
+            guard=guard,
+        )
+    except OSError as exc:
+        raise WebServerError(
+            f"无法监听 {settings.web_host}:{settings.web_port}（{getattr(exc, 'strerror', None) or exc}）。"
+            "请确认端口未被占用，或使用 --port 更换端口。"
+        ) from exc
