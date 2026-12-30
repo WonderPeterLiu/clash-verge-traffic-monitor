@@ -1,0 +1,1174 @@
+"""代理守护：检测 Clash Verge 代理状态，并在用户显式触发时执行开启 / 修复节点 / 关闭。
+
+判定与技能 clash-plus-monitor 保持一致：
+    port_listening   混合端口在监听（内核已加载配置）
+    system_proxy_on  系统代理指向混合端口
+    vpn_on           port_listening and system_proxy_on
+    online           经代理访问 test_url 得到 204
+    ok               vpn_on and online
+
+v1 只做监测与手动操作，不自动开启、不自动切换、不自动关闭；不修改任何 Clash 配置文件。
+"""
+from __future__ import annotations
+
+import copy
+import logging
+import os
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Callable
+
+from .clash_api import ClashAPIError, ClashClient, ClashControllerError, discover_controller
+from .config import (
+    GUARD_DEFAULTS,
+    ClashEndpoint,
+    ConfigError,
+    MonitorSettings,
+    load_yaml_file,
+    normalize_controller,
+    read_runtime_configs,
+)
+from .storage import Storage, StorageError
+from .system_control import MacSystemController
+
+logger = logging.getLogger(__name__)
+
+DEFAULT_MIXED_PORT = 7897
+SWITCH_COOLDOWN_SECONDS = 120.0
+MAX_SWITCHES_PER_HOUR = 3
+MAX_EVENTS_IN_STATUS = 5
+
+GROUP_BUILTIN_NAMES = frozenset(
+    {
+        "GLOBAL",
+        "DIRECT",
+        "REJECT",
+        "REJECT-DROP",
+        "REJECT-TINYGIF",
+        "PASS",
+        "COMPATIBLE",
+        "自动选择",
+        "故障转移",
+        "url-test",
+        "fallback",
+    }
+)
+NODE_EXCLUDED_NAMES = frozenset(
+    {
+        "GLOBAL",
+        "DIRECT",
+        "REJECT",
+        "REJECT-DROP",
+        "REJECT-TINYGIF",
+        "PASS",
+        "COMPATIBLE",
+        "自动选择",
+        "故障转移",
+    }
+)
+AD_KEYWORDS = (
+    "流量",
+    "重置",
+    "到期",
+    "过期",
+    "教程",
+    "官网",
+    "客户端",
+    "安卓",
+    "第三方",
+    "订阅",
+    "套餐",
+    "下载",
+    "解决",
+    "舍弃",
+    "剩余",
+    "expire",
+    "remaining",
+    "traffic",
+)
+
+# (匹配关键词, 规范地区名)；按关键词长度倒序匹配，优先匹配更具体的地名。
+_REGION_KEYWORDS: tuple[tuple[str, str], ...] = tuple(
+    sorted(
+        [
+            ("香港", "香港"),
+            ("澳门", "澳门"),
+            ("台湾", "台湾"),
+            ("日本", "日本"),
+            ("韩国", "韩国"),
+            ("新加坡", "新加坡"),
+            ("狮城", "新加坡"),
+            ("马来西亚", "马来"),
+            ("马来", "马来"),
+            ("印度尼西亚", "印尼"),
+            ("印尼", "印尼"),
+            ("美国", "美国"),
+            ("英国", "英国"),
+            ("德国", "德国"),
+            ("法国", "法国"),
+            ("荷兰", "荷兰"),
+            ("加拿大", "加拿大"),
+            ("澳大利亚", "澳大利亚"),
+            ("澳洲", "澳大利亚"),
+            ("新西兰", "新西兰"),
+            ("土耳其", "土耳其"),
+            ("越南", "越南"),
+            ("泰国", "泰国"),
+            ("瑞典", "瑞典"),
+            ("菲律宾", "菲律宾"),
+            ("印度", "印度"),
+            ("俄罗斯", "俄罗斯"),
+            ("巴西", "巴西"),
+            ("阿根廷", "阿根廷"),
+            ("阿联酋", "阿联酋"),
+            ("迪拜", "阿联酋"),
+            ("意大利", "意大利"),
+            ("西班牙", "西班牙"),
+            ("瑞士", "瑞士"),
+            ("波兰", "波兰"),
+            ("乌克兰", "乌克兰"),
+            ("以色列", "以色列"),
+        ],
+        key=lambda item: len(item[0]),
+        reverse=True,
+    )
+)
+
+
+class GuardError(RuntimeError):
+    """代理守护不可用或操作被拒绝。"""
+
+    def __init__(self, message: str, *, code: str = "error"):
+        super().__init__(message)
+        self.code = code
+
+
+@dataclass
+class GuardActionResult:
+    ok: bool
+    code: str
+    message: str
+    detail: dict[str, Any] = field(default_factory=dict)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {"ok": self.ok, "code": self.code, "message": self.message, "detail": dict(self.detail)}
+
+
+def _strip_leading_symbols(name: str) -> str:
+    index = 0
+    while index < len(name):
+        ch = name[index]
+        if ch.isalnum() or "\u4e00" <= ch <= "\u9fff":
+            break
+        index += 1
+    return name[index:].strip()
+
+
+def node_region(name: str) -> str:
+    """从节点名识别地区（支持国旗 emoji 等前缀符号）；无法识别返回空字符串。"""
+    text = str(name or "").strip()
+    if not text:
+        return ""
+    cleaned = _strip_leading_symbols(text)
+    for keyword, canonical in _REGION_KEYWORDS:
+        if cleaned.startswith(keyword) or text.startswith(keyword):
+            return canonical
+    for keyword, canonical in _REGION_KEYWORDS:
+        if keyword in cleaned:
+            return canonical
+    return ""
+
+
+def is_candidate_node(name: str) -> bool:
+    """是否为可切换的真实代理节点（排除内置目标、自动组、信息/广告节点）。"""
+    text = str(name or "").strip()
+    if not text:
+        return False
+    if text.upper() in NODE_EXCLUDED_NAMES or text in NODE_EXCLUDED_NAMES:
+        return False
+    lowered = text.lower()
+    for keyword in AD_KEYWORDS:
+        if keyword.isascii():
+            if keyword in lowered:
+                return False
+        elif keyword in text:
+            return False
+    return True
+
+
+def default_proxy_status(enabled: bool = True, mixed_port: int = DEFAULT_MIXED_PORT) -> dict[str, Any]:
+    """无守护运行时的基础状态结构（供 Web / 菜单栏读取）。"""
+    return {
+        "running": False,
+        "enabled": bool(enabled),
+        "mode": "monitor",
+        "checked_at": None,
+        "level": "unknown",
+        "summary": "代理守护未运行",
+        "hint": "代理守护仅在 run / app 模式下运行，并持续检测 Clash 代理状态。",
+        "gui_running": False,
+        "core_running": False,
+        "port_listening": False,
+        "system_proxy_on": False,
+        "system_proxy_services": [],
+        "api_listening": False,
+        "online": False,
+        "http_code": None,
+        "latency_ms": -1,
+        "vpn_on": False,
+        "ok": False,
+        "mixed_port": int(mixed_port or DEFAULT_MIXED_PORT),
+        "selector_group": "",
+        "current_node": "",
+        "node_count": 0,
+        "suppressed": False,
+        "error": None,
+        "action": None,
+        "last_action": None,
+    }
+
+
+def _safe_timeout(value: Any, default: float, low: float, high: float) -> float:
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return default
+    if isinstance(value, bool) or not (low <= number <= high):
+        return default
+    return number
+
+
+class ProxyGuard:
+    """代理状态采样与手动动作执行器。"""
+
+    def __init__(
+        self,
+        settings: MonitorSettings,
+        storage: Storage,
+        *,
+        controller: Any | None = None,
+        client_factory: Callable[[], Any] | None = None,
+    ):
+        self.settings = settings
+        self.storage = storage
+        guard_cfg = dict(GUARD_DEFAULTS)
+        guard_cfg.update(settings.guard or {})
+        self.enabled = bool(guard_cfg.get("enabled", True))
+        self.interval = _safe_timeout(guard_cfg.get("interval"), 30.0, 5.0, 600.0)
+        self.online_probe = bool(guard_cfg.get("online_probe", True))
+        self.test_url = str(guard_cfg.get("test_url") or GUARD_DEFAULTS["test_url"]).strip()
+        self.latency_threshold_ms = int(
+            _safe_timeout(guard_cfg.get("latency_threshold_ms"), 3000.0, 100.0, 60000.0)
+        )
+        self.probe_timeout_ms = int(
+            _safe_timeout(guard_cfg.get("probe_timeout_ms"), 5000.0, 500.0, 30000.0)
+        )
+        self.selector_group = str(guard_cfg.get("selector_group") or "").strip()
+        self.app_path = str(guard_cfg.get("app_path") or "").strip()
+        try:
+            self.override_port = int(guard_cfg.get("mixed_port") or 0)
+        except (TypeError, ValueError):
+            self.override_port = 0
+
+        if controller is None:
+            if not MacSystemController.is_supported():
+                raise GuardError(
+                    "代理守护仅支持 macOS；其他平台请继续使用流量统计功能。",
+                    code="unsupported_platform",
+                )
+            controller = MacSystemController(app_path=self.app_path)
+        self.controller = controller
+        self._client_factory = client_factory or self._discover_client
+        self._client: Any | None = None
+
+        # 行为参数（测试可覆盖）
+        self.ensure_timeout_seconds = 45.0
+        self.stop_timeout_seconds = 20.0
+        self.switch_cooldown_seconds = SWITCH_COOLDOWN_SECONDS
+        self.max_switches_per_hour = MAX_SWITCHES_PER_HOUR
+
+        self._state_lock = threading.RLock()
+        self._sample_lock = threading.Lock()
+        self._action_lock = threading.Lock()
+        self._action_thread: threading.Thread | None = None
+        self._wake_condition = threading.Condition()
+        self._check_pending = False
+        self._stop_event: threading.Event | None = None
+        self._started = False
+        self._last_level: str | None = None
+        self._suppressed = False
+        self._last_action: dict[str, Any] | None = None
+        self._action: dict[str, Any] | None = None
+        self._file_port: int | None = None
+        self._switch_history: list[float] = self._load_switch_history()
+        self._snapshot: dict[str, Any] = default_proxy_status(self.enabled, self._initial_port_hint())
+        self._snapshot["hint"] = (
+            "尚未完成首次检测。" if self.enabled else "代理守护已关闭（guard.enabled=false）。"
+        )
+        self._snapshot["summary"] = "等待检测" if self.enabled else "代理守护已关闭"
+
+        self._clock: Callable[[], float] = time.time
+        self._monotonic: Callable[[], float] = time.monotonic
+        self._sleep_impl: Callable[[float], None] | None = None
+
+    # ------------------------------------------------------------------
+    # 基础辅助
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _now_ms() -> int:
+        return int(time.time() * 1000)
+
+    def _sleep(self, seconds: float) -> None:
+        seconds = max(0.0, float(seconds))
+        if self._stop_event is not None:
+            self._stop_event.wait(seconds)
+        elif self._sleep_impl is not None:
+            self._sleep_impl(seconds)
+        else:
+            time.sleep(seconds)
+
+    def _stop_requested(self) -> bool:
+        return bool(self._stop_event is not None and self._stop_event.is_set())
+
+    def _initial_port_hint(self) -> int:
+        if self.override_port > 0:
+            return self.override_port
+        return self._config_file_port() or DEFAULT_MIXED_PORT
+
+    def _config_file_port(self) -> int | None:
+        if self._file_port is not None:
+            return self._file_port
+        port: int | None = None
+        clash_dir = self.settings.clash_dir
+        if clash_dir is not None:
+            try:
+                configs = read_runtime_configs(clash_dir)
+            except Exception:  # noqa: BLE001
+                configs = {}
+            for name in ("clash-verge.yaml", "config.yaml"):
+                cfg = configs.get(name) or {}
+                for key in ("mixed-port", "port"):
+                    value = cfg.get(key)
+                    if isinstance(value, int) and not isinstance(value, bool) and value > 0:
+                        port = value
+                        break
+                if port:
+                    break
+            if port is None:
+                verge = clash_dir / "verge.yaml"
+                if verge.is_file():
+                    try:
+                        data = load_yaml_file(verge)
+                    except ConfigError:
+                        data = None
+                    if isinstance(data, dict):
+                        value = data.get("verge_mixed_port")
+                        if isinstance(value, int) and not isinstance(value, bool) and value > 0:
+                            port = value
+        if port is not None:
+            self._file_port = int(port)
+        return self._file_port
+
+    def _verge_system_proxy_disabled(self) -> bool:
+        clash_dir = self.settings.clash_dir
+        if clash_dir is None:
+            return False
+        verge = clash_dir / "verge.yaml"
+        if not verge.is_file():
+            return False
+        try:
+            data = load_yaml_file(verge)
+        except ConfigError:
+            return False
+        if not isinstance(data, dict):
+            return False
+        value = data.get("enable_system_proxy")
+        if value is False:
+            return True
+        if isinstance(value, str) and value.strip().lower() == "false":
+            return True
+        return False
+
+    def _load_switch_history(self) -> list[float]:
+        try:
+            raw = self.storage.get_meta("guard_switch_history")
+        except StorageError:
+            return []
+        now = time.time()
+        if not isinstance(raw, list):
+            return []
+        history: list[float] = []
+        for item in raw:
+            if isinstance(item, (int, float)) and not isinstance(item, bool):
+                value = float(item)
+                if now - 3600.0 <= value <= now + 60.0:
+                    history.append(value)
+        history.sort()
+        return history
+
+    def _save_switch_history(self) -> None:
+        self._prune_switch_history(self._clock())
+        try:
+            self.storage.set_meta("guard_switch_history", list(self._switch_history))
+        except StorageError:
+            logger.warning("保存节点切换记录失败", exc_info=False)
+
+    def _prune_switch_history(self, now_wall: float) -> None:
+        cutoff = now_wall - 3600.0
+        self._switch_history = [item for item in self._switch_history if item >= cutoff]
+
+    # ------------------------------------------------------------------
+    # 控制接口与状态采样
+    # ------------------------------------------------------------------
+
+    def _discover_client(self) -> Any:
+        if self.settings.clash_dir is not None:
+            discovered = discover_controller(
+                self.settings.clash_dir,
+                self.settings.explicit_controller,
+                self.settings.explicit_secret,
+                timeout=2.0,
+            )
+            return discovered.client
+        explicit = self.settings.explicit_controller
+        if explicit:
+            url = normalize_controller(explicit)
+            if not url:
+                raise ClashControllerError("控制接口地址为空或格式不合法")
+            if url.startswith("unix://"):
+                endpoint = ClashEndpoint("unix", url[len("unix://") :], self.settings.explicit_secret or "")
+            else:
+                endpoint = ClashEndpoint("http", url, self.settings.explicit_secret or "")
+            return ClashClient(endpoint, timeout=2.0)
+        raise ClashControllerError("未找到 Clash Verge 配置目录，无法访问控制接口")
+
+    def _probe_api(self) -> tuple[bool, dict[str, Any] | None, str | None]:
+        if self._client is None:
+            try:
+                self._client = self._client_factory()
+            except Exception as exc:  # noqa: BLE001
+                return False, None, str(exc) or "Clash 控制接口不可用"
+        try:
+            configs = self._client.get_configs()
+        except ClashAPIError as exc:
+            self._client = None
+            return False, None, str(exc)
+        except Exception as exc:  # noqa: BLE001
+            self._client = None
+            return False, None, str(exc)
+        if not isinstance(configs, dict):
+            configs = {}
+        return True, configs, None
+
+    def _resolve_port(self, configs: dict[str, Any] | None) -> int:
+        if self.override_port > 0:
+            return self.override_port
+        if isinstance(configs, dict):
+            value = configs.get("mixed-port")
+            if isinstance(value, (int, float)) and not isinstance(value, bool) and value > 0:
+                return int(value)
+        return self._config_file_port() or DEFAULT_MIXED_PORT
+
+    def _pick_group(
+        self, proxies: dict[str, Any], group_override: str = ""
+    ) -> tuple[str, dict[str, Any], str | None]:
+        explicit = (group_override or self.selector_group or "").strip()
+        if explicit:
+            info = proxies.get(explicit)
+            if isinstance(info, dict) and info.get("type") == "Selector":
+                return explicit, info, None
+            return "", {}, f"未找到可用的 Selector 策略组「{explicit}」"
+        candidates: list[tuple[str, dict[str, Any]]] = []
+        for name, info in proxies.items():
+            if not isinstance(info, dict) or info.get("type") != "Selector":
+                continue
+            if not info.get("all"):
+                continue
+            if name in GROUP_BUILTIN_NAMES or name.upper() in GROUP_BUILTIN_NAMES:
+                continue
+            candidates.append((name, info))
+        if not candidates:
+            return "", {}, "未找到可用的 Selector 策略组"
+        candidates.sort(key=lambda item: -len(item[1].get("all") or []))
+        name, info = candidates[0]
+        return name, info, None
+
+    def _classify(self, snapshot: dict[str, Any]) -> tuple[str, str, str]:
+        if not self.enabled:
+            return "unknown", "代理守护已关闭", "配置 guard.enabled=false，已停止检测。"
+        port = snapshot["mixed_port"]
+        latency = snapshot["latency_ms"]
+        if snapshot["ok"]:
+            extra = f"（{int(latency)} ms）" if isinstance(latency, (int, float)) and latency >= 0 else ""
+            return "ok", "代理正常", f"系统代理已生效，经代理联网正常{extra}。"
+        if snapshot["vpn_on"]:
+            code = snapshot["http_code"]
+            reason = f"HTTP {code}" if code else "连接失败或超时"
+            return (
+                "offline",
+                "已开启但无法联网",
+                f"系统代理已开启，但经代理访问测试地址失败（{reason}）。可尝试一键修复节点。",
+            )
+        listening = bool(snapshot["port_listening"])
+        proxy_on = bool(snapshot["system_proxy_on"])
+        gui = bool(snapshot["gui_running"])
+        if not gui and not listening and not proxy_on:
+            hint = "Clash Verge 未运行，系统代理也未指向 Clash 端口。"
+        elif listening and not proxy_on:
+            hint = f"Clash 内核端口 {port} 在监听，但系统代理未指向该端口。"
+        elif proxy_on and not listening:
+            hint = f"系统代理已指向 Clash 端口 {port}，但内核端口未监听。"
+        elif gui and not listening and not proxy_on:
+            hint = "Clash Verge 正在运行，但代理尚未开启。"
+        else:
+            hint = "代理未开启。"
+        return "off", "代理未开启", hint
+
+    def sample(self, probe_online: bool | None = None, persist: bool = True) -> dict[str, Any]:
+        """执行一次完整检测并返回状态快照。"""
+        with self._sample_lock:
+            now = self._now_ms()
+            api_ok, configs, api_error = self._probe_api()
+            port = self._resolve_port(configs)
+            try:
+                gui = bool(self.controller.gui_running())
+                core = bool(self.controller.core_running())
+                listening = bool(self.controller.port_listening(port))
+                services = list(self.controller.system_proxy_services(port))
+            except Exception as exc:  # noqa: BLE001
+                logger.exception("探测系统代理状态失败")
+                api_error = api_error or f"系统状态探测失败：{exc}"
+                gui = core = listening = False
+                services = []
+            proxy_on = bool(services)
+            vpn_on = bool(listening and proxy_on)
+
+            online = False
+            http_code: int | None = None
+            latency_ms = -1
+            do_probe = self.online_probe if probe_online is None else bool(probe_online)
+            if listening and do_probe:
+                try:
+                    http_code, latency_ms = self.controller.probe_online(
+                        "127.0.0.1", port, self.test_url, self.probe_timeout_ms
+                    )
+                except Exception:  # noqa: BLE001
+                    http_code, latency_ms = None, -1
+                online = http_code == 204
+
+            group = ""
+            current = ""
+            node_count = 0
+            group_error: str | None = None
+            if api_ok and self._client is not None:
+                try:
+                    proxies = self._client.get_proxies()
+                    group, info, group_error = self._pick_group(proxies)
+                    if group and isinstance(info, dict):
+                        current = str(info.get("now") or "")
+                        nodes = info.get("all") or []
+                        node_count = sum(
+                            1 for node in nodes if isinstance(node, str) and is_candidate_node(node)
+                        )
+                except Exception as exc:  # noqa: BLE001
+                    api_ok = False
+                    self._client = None
+                    api_error = str(exc) or "读取节点状态失败"
+                    group_error = None
+
+            ok = bool(vpn_on and online)
+            snapshot: dict[str, Any] = {
+                "running": self._started,
+                "enabled": self.enabled,
+                "mode": "monitor",
+                "checked_at": now,
+                "level": "unknown",
+                "summary": "",
+                "hint": "",
+                "gui_running": gui,
+                "core_running": core,
+                "port_listening": listening,
+                "system_proxy_on": proxy_on,
+                "system_proxy_services": services,
+                "api_listening": bool(api_ok),
+                "online": online,
+                "http_code": http_code,
+                "latency_ms": latency_ms,
+                "vpn_on": vpn_on,
+                "ok": ok,
+                "mixed_port": port,
+                "selector_group": group,
+                "current_node": current,
+                "node_count": node_count,
+                "suppressed": self._suppressed,
+                "error": group_error or api_error,
+                "action": copy.deepcopy(self._action),
+                "last_action": copy.deepcopy(self._last_action),
+            }
+            level, summary, hint = self._classify(snapshot)
+            snapshot["level"] = level
+            snapshot["summary"] = summary
+            snapshot["hint"] = hint
+            if ok and self._suppressed:
+                self._suppressed = False
+                snapshot["suppressed"] = False
+            with self._state_lock:
+                self._snapshot = snapshot
+            if persist:
+                self._persist_snapshot(snapshot)
+            if level != self._last_level:
+                logger.info(
+                    "代理状态：%s（vpn_on=%s online=%s 端口=%s 系统代理=%s 节点=%s）",
+                    summary,
+                    vpn_on,
+                    online,
+                    port,
+                    "、".join(services) or "无",
+                    current or "—",
+                )
+                self._last_level = level
+            return copy.deepcopy(snapshot)
+
+    def _persist_snapshot(self, snapshot: dict[str, Any]) -> None:
+        try:
+            self.storage.set_meta("guard_status", snapshot)
+        except StorageError:
+            logger.debug("写入代理守护状态失败", exc_info=False)
+
+    def _loop_sample(self) -> None:
+        with self._state_lock:
+            if self._action and self._action.get("running"):
+                return
+        try:
+            self.sample()
+        except Exception:  # noqa: BLE001
+            logger.exception("代理守护采样失败")
+
+    # ------------------------------------------------------------------
+    # 后台循环
+    # ------------------------------------------------------------------
+
+    def run(self, stop_event: threading.Event) -> None:
+        self._stop_event = stop_event
+        if not self.enabled:
+            logger.info("代理守护已关闭（guard.enabled=false），不启动监听")
+            return
+        self._started = True
+        logger.info("代理守护启动（检测间隔 %.0f 秒，在线探测=%s）", self.interval, self.online_probe)
+        try:
+            while not stop_event.is_set():
+                self._loop_sample()
+                with self._wake_condition:
+                    if not stop_event.is_set() and not self._check_pending:
+                        self._wake_condition.wait(timeout=self.interval)
+                    self._check_pending = False
+        finally:
+            self._started = False
+            logger.info("代理守护已停止")
+
+    def request_check(self) -> None:
+        """请求尽快重新检测一次（不阻塞调用方）。"""
+        with self._wake_condition:
+            self._check_pending = True
+            self._wake_condition.notify_all()
+
+    def wake(self) -> None:
+        """应用退出时唤醒等待中的守护线程。"""
+        with self._wake_condition:
+            self._wake_condition.notify_all()
+
+    def wait_idle(self, timeout: float = 5.0) -> bool:
+        """等待正在执行的动作线程结束（应用退出时调用）。"""
+        thread = self._action_thread
+        if thread is not None and thread.is_alive():
+            thread.join(timeout=max(0.0, float(timeout)))
+        return not (thread is not None and thread.is_alive())
+
+    # ------------------------------------------------------------------
+    # 状态读取（供 Web / 菜单栏）
+    # ------------------------------------------------------------------
+
+    def status(self, include_events: bool = True) -> dict[str, Any]:
+        with self._state_lock:
+            data = copy.deepcopy(self._snapshot)
+            data["running"] = self._started
+            data["action"] = copy.deepcopy(self._action)
+            data["suppressed"] = self._suppressed
+            data["last_action"] = copy.deepcopy(self._last_action)
+        if include_events:
+            try:
+                events = self.storage.recent_guard_events(MAX_EVENTS_IN_STATUS)
+            except StorageError:
+                events = []
+            data["events"] = events
+            if events and data.get("last_action") is None:
+                data["last_action"] = events[0]
+        else:
+            data["events"] = []
+        return data
+
+    # ------------------------------------------------------------------
+    # 动作调度
+    # ------------------------------------------------------------------
+
+    def _begin_action(self, kind: str, source: str) -> None:
+        action = {
+            "running": True,
+            "kind": kind,
+            "started_at": self._now_ms(),
+            "message": None,
+            "source": source,
+        }
+        with self._state_lock:
+            self._action = action
+            self._snapshot["action"] = copy.deepcopy(action)
+
+    def _finish_action(self, kind: str, result: GuardActionResult, source: str) -> None:
+        now = self._now_ms()
+        event_id: int | None = None
+        try:
+            event_id = self.storage.add_guard_event(
+                kind, result.ok, result.code, result.message, result.detail, now
+            )
+        except StorageError:
+            logger.warning("写入代理守护事件失败", exc_info=False)
+        last = {
+            "id": event_id,
+            "at_ms": now,
+            "kind": kind,
+            "ok": bool(result.ok),
+            "code": result.code,
+            "message": result.message,
+            "detail": dict(result.detail),
+            "source": source,
+        }
+        with self._state_lock:
+            self._last_action = last
+            self._action = None
+            self._snapshot["action"] = None
+            self._snapshot["last_action"] = copy.deepcopy(last)
+            if kind == "stop" and result.ok and result.code in ("stopped", "already_off"):
+                self._snapshot["suppressed"] = self._suppressed
+        self._persist_snapshot(self._snapshot)
+        logger.info("代理操作 %s：%s（%s）", kind, "成功" if result.ok else "失败", result.message)
+
+    def _run_and_finish(self, kind: str, source: str) -> GuardActionResult:
+        try:
+            if kind == "ensure":
+                result = self._action_ensure()
+            elif kind == "fix":
+                result = self._action_fix()
+            elif kind == "stop":
+                result = self._action_stop()
+            else:
+                result = GuardActionResult(False, "bad_action", f"不支持的操作：{kind}")
+        except Exception as exc:  # noqa: BLE001
+            logger.exception("代理守护操作失败：%s", kind)
+            result = GuardActionResult(False, "error", f"操作失败：{exc}")
+        self._finish_action(kind, result, source)
+        return result
+
+    def execute(self, kind: str, *, confirm: bool = True, source: str = "cli") -> GuardActionResult:
+        """同步执行一个代理操作（供 CLI 调用）。"""
+        if kind not in ("ensure", "fix", "stop"):
+            return GuardActionResult(False, "bad_action", f"不支持的操作：{kind}")
+        if not self.enabled:
+            return GuardActionResult(False, "disabled", "代理守护已关闭（guard.enabled=false）。")
+        if kind == "stop" and not confirm:
+            return GuardActionResult(False, "confirm_required", "关闭代理需要二次确认（confirm=true）。")
+        if not self._action_lock.acquire(blocking=False):
+            return GuardActionResult(False, "busy", "已有操作正在进行，请稍候再试。")
+        try:
+            self._begin_action(kind, source)
+            return self._run_and_finish(kind, source)
+        finally:
+            self._action_lock.release()
+
+    def start_action(self, kind: str, *, confirm: bool = False, source: str = "web") -> bool:
+        """后台启动一个代理操作（供 Web / 菜单栏调用），立即返回。"""
+        if not self.enabled:
+            raise GuardError("代理守护已关闭（guard.enabled=false）", code="disabled")
+        if kind == "check":
+            self.request_check()
+            return True
+        if kind not in ("ensure", "fix", "stop"):
+            raise GuardError(f"不支持的操作：{kind}", code="bad_action")
+        if kind == "stop" and not confirm:
+            raise GuardError("关闭代理需要二次确认", code="confirm_required")
+        if not self._action_lock.acquire(blocking=False):
+            raise GuardError("已有操作正在进行，请稍候再试", code="busy")
+        try:
+            self._begin_action(kind, source)
+
+            def worker() -> None:
+                try:
+                    self._run_and_finish(kind, source)
+                finally:
+                    self._action_lock.release()
+
+            thread = threading.Thread(target=worker, name=f"guard-{kind}", daemon=True)
+            self._action_thread = thread
+            thread.start()
+            return True
+        except Exception:
+            with self._state_lock:
+                self._action = None
+                self._snapshot["action"] = None
+            self._action_lock.release()
+            raise
+
+    # ------------------------------------------------------------------
+    # 具体动作
+    # ------------------------------------------------------------------
+
+    def _quick_vpn_on(self) -> bool:
+        api_ok, configs, _ = self._probe_api()
+        port = self._resolve_port(configs if api_ok else None)
+        try:
+            if not self.controller.port_listening(port):
+                return False
+            return bool(self.controller.system_proxy_services(port))
+        except Exception:  # noqa: BLE001
+            return False
+
+    def _action_ensure(self) -> GuardActionResult:
+        state = self.sample()
+        if state["vpn_on"]:
+            self._suppressed = False
+            with self._state_lock:
+                self._snapshot["suppressed"] = False
+            return GuardActionResult(True, "already_on", "代理已开启，无需操作。")
+
+        if self._verge_system_proxy_disabled():
+            return GuardActionResult(
+                False,
+                "system_proxy_disabled",
+                "Clash Verge 配置中 enable_system_proxy=false，重启后不会启用系统代理；"
+                "请先在 Clash Verge 设置中开启「系统代理」（本程序不会修改你的配置文件）。",
+            )
+        app = self.controller.app_path
+        if not app or not os.path.isdir(app):
+            return GuardActionResult(
+                False,
+                "app_not_found",
+                "未找到 Clash Verge 应用；请确认已安装 Clash Verge，或在配置 guard.app_path 指定应用路径。",
+            )
+
+        self.controller.quit_gui()
+        if self._stop_requested():
+            return GuardActionResult(False, "cancelled", "应用正在退出，操作已取消。")
+        if not self.controller.start_app():
+            return GuardActionResult(False, "launch_failed", f"无法启动 Clash Verge：{app}")
+
+        deadline = self._monotonic() + float(self.ensure_timeout_seconds)
+        while self._monotonic() < deadline:
+            if self._stop_requested():
+                return GuardActionResult(False, "cancelled", "应用正在退出，操作已取消。")
+            self._sleep(1.5)
+            if self._quick_vpn_on():
+                break
+
+        final = self.sample()
+        if final["vpn_on"]:
+            self._suppressed = False
+            with self._state_lock:
+                self._snapshot["suppressed"] = False
+            return GuardActionResult(
+                True,
+                "enabled",
+                f"代理已开启：系统代理已指向 Clash 端口 {final['mixed_port']}，端口正在监听。",
+                {"mixed_port": final["mixed_port"], "vpn_on": True, "online": final["online"]},
+            )
+        seconds = int(round(self.ensure_timeout_seconds))
+        return GuardActionResult(
+            False,
+            "ensure_timeout",
+            f"已启动 Clash Verge，但 {seconds} 秒内代理仍未生效；"
+            "请检查 Clash Verge 是否正常运行、订阅是否已加载。",
+        )
+
+    def _action_stop(self) -> GuardActionResult:
+        state = self.sample()
+        port = int(state.get("mixed_port") or DEFAULT_MIXED_PORT)
+        if not state["vpn_on"] and not state["system_proxy_on"]:
+            self._suppressed = True
+            with self._state_lock:
+                self._snapshot["suppressed"] = True
+            return GuardActionResult(True, "already_off", "代理本就处于关闭状态（系统代理未指向 Clash 端口）。")
+
+        try:
+            ok_proxy, proxy_msg = self.controller.disable_system_proxy(port)
+        except Exception as exc:  # noqa: BLE001
+            logger.exception("关闭系统代理失败")
+            return GuardActionResult(False, "proxy_disable_failed", f"关闭系统代理失败：{exc}")
+        if not ok_proxy:
+            return GuardActionResult(False, "proxy_disable_failed", proxy_msg)
+
+        self.controller.quit_gui()
+        deadline = self._monotonic() + float(self.stop_timeout_seconds)
+        while self._monotonic() < deadline:
+            if self._stop_requested():
+                return GuardActionResult(False, "cancelled", "应用正在退出，操作已取消。")
+            # 只要系统代理不再指向 Clash 端口，流量就不再走代理（vpn_on=false）；
+            # root 内核服务可能稍后才释放端口，无需为此等到超时。
+            try:
+                still_proxy = bool(self.controller.system_proxy_services(port))
+            except Exception:  # noqa: BLE001
+                still_proxy = False
+            if not still_proxy:
+                break
+            if not self.controller.port_listening(port):
+                break
+            self._sleep(1.0)
+
+        final = self.sample()
+        if not final["vpn_on"]:
+            self._suppressed = True
+            with self._state_lock:
+                self._snapshot["suppressed"] = True
+            suffix = "" if final["gui_running"] else "，并已退出 Clash Verge"
+            return GuardActionResult(
+                True,
+                "stopped",
+                f"已关闭代理：{proxy_msg}{suffix}。可随时点击「开启代理」恢复。",
+                {
+                    "mixed_port": port,
+                    "system_proxy_services": state.get("system_proxy_services", []),
+                },
+            )
+        return GuardActionResult(
+            False,
+            "stop_timeout",
+            "已执行关闭操作，但系统代理仍指向 Clash 端口；请检查 Clash Verge 或手动关闭系统代理。",
+        )
+
+    def _measure_one(self, client: Any, name: str) -> int:
+        try:
+            delay = client.get_delay(name, self.test_url, self.probe_timeout_ms)
+        except Exception:  # noqa: BLE001
+            return -1
+        if isinstance(delay, bool) or not isinstance(delay, (int, float)):
+            return -1
+        return int(delay)
+
+    def _measure_many(self, client: Any, names: list[str]) -> dict[str, int]:
+        if not names:
+            return {}
+        healthy: dict[str, int] = {}
+        workers = min(6, len(names))
+        with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="guard-delay") as pool:
+            futures = {pool.submit(self._measure_one, client, name): name for name in names}
+            for future in as_completed(futures):
+                name = futures[future]
+                try:
+                    delay = int(future.result())
+                except Exception:  # noqa: BLE001
+                    delay = -1
+                if 0 < delay <= self.latency_threshold_ms:
+                    healthy[name] = delay
+        return healthy
+
+    def _action_fix(self) -> GuardActionResult:
+        state = self.sample()
+        if not state["api_listening"] or self._client is None:
+            detail = f"（{state['error']}）" if state.get("error") else ""
+            return GuardActionResult(
+                False, "api_unavailable", f"Clash 控制接口不可用{detail}，无法检测或切换节点。"
+            )
+        if not state["vpn_on"]:
+            return GuardActionResult(False, "vpn_off", "代理未开启，请先开启代理，再修复节点。")
+        client = self._client
+        try:
+            proxies = client.get_proxies()
+        except Exception as exc:  # noqa: BLE001
+            return GuardActionResult(False, "api_unavailable", f"读取节点信息失败：{exc}")
+        group, info, group_error = self._pick_group(proxies)
+        if not group:
+            return GuardActionResult(False, "group_not_found", group_error or "未找到可用的策略组。")
+        current = str(info.get("now") or "")
+        all_nodes = [node for node in (info.get("all") or []) if isinstance(node, str) and node.strip()]
+        if not current or not is_candidate_node(current):
+            return GuardActionResult(
+                False,
+                "not_proxy_node",
+                f"策略组「{group}」当前选中的「{current or '未知'}」不是代理节点，无需修复。",
+            )
+
+        current_delay = self._measure_one(client, current)
+        if 0 < current_delay <= self.latency_threshold_ms:
+            return GuardActionResult(
+                True,
+                "healthy",
+                f"当前节点「{current}」正常（{current_delay} ms），无需切换。",
+                {"group": group, "current": current, "delay_ms": current_delay},
+            )
+
+        now_wall = self._clock()
+        self._prune_switch_history(now_wall)
+        if self._switch_history:
+            elapsed = now_wall - self._switch_history[-1]
+            if elapsed < self.switch_cooldown_seconds:
+                wait = max(1, int(self.switch_cooldown_seconds - elapsed) + 1)
+                return GuardActionResult(
+                    False,
+                    "cooldown",
+                    f"距上次切换节点不足 {int(self.switch_cooldown_seconds)} 秒，请 {wait} 秒后再试。",
+                )
+        if len(self._switch_history) >= self.max_switches_per_hour:
+            return GuardActionResult(
+                False,
+                "rate_limited",
+                f"过去 1 小时内已切换 {len(self._switch_history)} 次，达到上限"
+                f"（{self.max_switches_per_hour} 次）；请稍后再试或手动切换。",
+            )
+
+        candidates = [node for node in all_nodes if node != current and is_candidate_node(node)]
+        if not candidates:
+            return GuardActionResult(False, "no_candidates", f"策略组「{group}」中没有可切换的代理节点。")
+
+        current_region = node_region(current)
+        same_region = [node for node in candidates if current_region and node_region(node) == current_region]
+        other_region = [node for node in candidates if node not in same_region]
+
+        chosen: tuple[str, int] | None = None
+        tested = 0
+        for batch in (same_region, other_region):
+            if not batch:
+                continue
+            healthy = self._measure_many(client, batch)
+            tested += len(batch)
+            if healthy:
+                best_name = min(healthy, key=lambda name: (healthy[name], batch.index(name)))
+                chosen = (best_name, healthy[best_name])
+                break
+            if self._stop_requested():
+                return GuardActionResult(False, "cancelled", "应用正在退出，操作已取消。")
+        if chosen is None:
+            return GuardActionResult(
+                False,
+                "all_timeout",
+                f"所有候选节点（{len(candidates)} 个）均未通过延迟检测，未切换节点。",
+                {"group": group, "current": current, "tested": tested},
+            )
+
+        target, target_delay = chosen
+        try:
+            client.select_proxy(group, target)
+            after = client.get_proxy(group)
+        except Exception as exc:  # noqa: BLE001
+            return GuardActionResult(False, "switch_failed", f"切换节点失败：{exc}")
+        now_current = str(after.get("now") or "") if isinstance(after, dict) else ""
+        if now_current != target:
+            return GuardActionResult(
+                False,
+                "switch_unverified",
+                f"已请求切换到「{target}」，但策略组当前节点为「{now_current or '未知'}」，请重试。",
+            )
+        self._switch_history.append(now_wall)
+        self._save_switch_history()
+        same = bool(current_region and node_region(target) == current_region)
+        message = f"已从「{current}」切换到「{target}」（{target_delay} ms{'，同地区' if same else ''}）。"
+        self.sample()
+        return GuardActionResult(
+            True,
+            "switched",
+            message,
+            {
+                "group": group,
+                "from": current,
+                "to": target,
+                "delay_ms": target_delay,
+                "same_region": same,
+                "current_delay_ms": current_delay,
+                "tested": tested,
+            },
+        )
+
+    # ------------------------------------------------------------------
+    # CLI 辅助：节点列表、延迟与手动切换
+    # ------------------------------------------------------------------
+
+    def _require_client(self) -> Any:
+        api_ok, _configs, error = self._probe_api()
+        if not api_ok or self._client is None:
+            raise GuardError(f"Clash 控制接口不可用：{error or '未知错误'}", code="api_unavailable")
+        return self._client
+
+    def describe_group(self, group_name: str = "") -> tuple[str, str, list[dict[str, Any]]]:
+        client = self._require_client()
+        try:
+            proxies = client.get_proxies()
+        except Exception as exc:  # noqa: BLE001
+            raise GuardError(f"读取节点信息失败：{exc}", code="api_unavailable") from exc
+        if group_name:
+            info = proxies.get(group_name)
+            if not isinstance(info, dict):
+                raise GuardError(f"未找到策略组：{group_name}", code="group_not_found")
+            group = group_name
+        else:
+            group, info, error = self._pick_group(proxies)
+            if not group:
+                raise GuardError(error or "未找到可用的策略组", code="group_not_found")
+        current = str(info.get("now") or "")
+        nodes: list[dict[str, Any]] = []
+        for name in info.get("all") or []:
+            if not isinstance(name, str) or not name.strip():
+                continue
+            nodes.append(
+                {
+                    "name": name,
+                    "region": node_region(name) or None,
+                    "candidate": is_candidate_node(name),
+                    "current": name == current,
+                }
+            )
+        if group_name and info.get("type") != "Selector":
+            raise GuardError(f"策略组「{group}」不是 Selector 类型，无法切换节点", code="not_selector")
+        return group, current, nodes
+
+    def delay_node(self, name: str) -> int:
+        client = self._require_client()
+        return self._measure_one(client, name)
+
+    def switch_node(self, name: str, group_name: str = "") -> str:
+        if not name or not name.strip():
+            raise GuardError("请指定要切换到的节点名称。", code="bad_argument")
+        client = self._require_client()
+        try:
+            proxies = client.get_proxies()
+        except Exception as exc:  # noqa: BLE001
+            raise GuardError(f"读取节点信息失败：{exc}", code="api_unavailable") from exc
+        if group_name:
+            info = proxies.get(group_name)
+            if not isinstance(info, dict):
+                raise GuardError(f"未找到策略组：{group_name}", code="group_not_found")
+            group = group_name
+        else:
+            group, info, error = self._pick_group(proxies)
+            if not group:
+                raise GuardError(error or "未找到可用的策略组", code="group_not_found")
+        if info.get("type") != "Selector":
+            raise GuardError(f"策略组「{group}」不是 Selector 类型，无法切换节点", code="not_selector")
+        available = [n for n in (info.get("all") or []) if isinstance(n, str)]
+        if name not in available:
+            raise GuardError(f"策略组「{group}」中不存在节点「{name}」", code="node_not_found")
+        try:
+            client.select_proxy(group, name)
+            after = client.get_proxy(group)
+        except Exception as exc:  # noqa: BLE001
+            raise GuardError(f"切换节点失败：{exc}", code="switch_failed") from exc
+        if str(after.get("now") or "") != name:
+            raise GuardError(f"切换未生效：当前节点为「{after.get('now')}」", code="switch_unverified")
+        message = f"已将策略组「{group}」切换到「{name}」。"
+        try:
+            self.storage.add_guard_event(
+                "switch", True, "switched", message, {"group": group, "to": name}, self._now_ms()
+            )
+        except StorageError:
+            logger.warning("写入节点切换记录失败", exc_info=False)
+        self.sample()
+        return message
