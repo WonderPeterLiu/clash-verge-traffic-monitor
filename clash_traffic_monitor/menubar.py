@@ -71,15 +71,25 @@ def format_rate_full(bps: float | int) -> str:
     return f"{value:.1f} {units[idx]}"
 
 
-def format_status(state: dict[str, Any] | None) -> tuple[str, str]:
-    """根据采集器状态返回菜单栏标题与提示文本。"""
+def format_status(state: dict[str, Any] | None, alert: dict[str, Any] | None = None) -> tuple[str, str]:
+    """根据采集器状态返回菜单栏标题与提示文本；有近期警示提醒时追加状态标记。"""
     data = state if isinstance(state, dict) else {}
     if not data.get("connected"):
-        return "Clash 未连接", "Clash 控制接口未连接，正在自动重试；点击查看历史数据"
-    up = data.get("upload_bps") or 0
-    down = data.get("download_bps") or 0
-    title = f"↑{format_rate_compact(up)} ↓{format_rate_compact(down)}"
-    tooltip = f"上传 {format_rate_full(up)} · 下载 {format_rate_full(down)}"
+        title, tooltip = "Clash 未连接", "Clash 控制接口未连接，正在自动重试；点击查看历史数据"
+    else:
+        up = data.get("upload_bps") or 0
+        down = data.get("download_bps") or 0
+        title = f"↑{format_rate_compact(up)} ↓{format_rate_compact(down)}"
+        tooltip = f"上传 {format_rate_full(up)} · 下载 {format_rate_full(down)}"
+    alert_data = alert if isinstance(alert, dict) else {}
+    try:
+        count = int(alert_data.get("count") or 0)
+    except (TypeError, ValueError):
+        count = 0
+    if count > 0:
+        title = f"{title} ⚠"
+        latest = str(alert_data.get("title") or "").strip()
+        tooltip += f" · {count} 条提醒" + (f"：{latest}" if latest else "")
     return title, tooltip
 
 
@@ -132,6 +142,7 @@ def run_app(
     wake_callback: Callable[[], None] | None = None,
     guard_status_provider: Callable[[], dict[str, Any]] | None = None,
     guard_action: Callable[[str], tuple[bool, str]] | None = None,
+    alert_provider: Callable[[], dict[str, Any]] | None = None,
     show_on_start: bool = True,
     show_window_on_start: bool = False,
 ) -> None:
@@ -302,13 +313,20 @@ def run_app(
         except Exception:  # noqa: BLE001
             logger.exception("读取采集状态失败")
             status = {}
-        title, tooltip = format_status(status)
-        if title != state.get("last_title"):
+        alert_info: dict[str, Any] | None = None
+        if alert_provider is not None:
+            try:
+                alert_info = alert_provider() or {}
+            except Exception:  # noqa: BLE001
+                logger.exception("读取提醒摘要失败")
+        title, tooltip = format_status(status, alert_info)
+        if title != state.get("last_title") or tooltip != state.get("last_tooltip"):
             button = state.get("button")
             if button is not None:
                 button.setTitle_(" " + title)
                 button.setToolTip_(tooltip)
             state["last_title"] = title
+            state["last_tooltip"] = tooltip
         consume = state.get("consume_show_request")
         if consume is not None:
             try:

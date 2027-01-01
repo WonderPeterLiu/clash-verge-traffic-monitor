@@ -33,6 +33,8 @@ CONFIG_FILE_KEYS = {
     "process_matching",
     "db_path",
     "guard",
+    "alerts",
+    "subscriptions",
 }
 
 # 代理守护（手动/只读监测）默认设置；可通过 config.json 的 guard 块覆盖。
@@ -46,6 +48,24 @@ GUARD_DEFAULTS: dict[str, Any] = {
     "selector_group": "",
     "app_path": "",
     "mixed_port": 0,
+}
+
+# 提醒与通知默认设置；可通过 config.json 的 alerts 块覆盖。
+ALERTS_DEFAULTS: dict[str, Any] = {
+    "enabled": True,
+    "low_quota_ratio": 0.10,
+    "expire_days": 3,
+    "notify_guard": True,
+    "notify_actions": True,
+    "system_notifications": True,
+}
+
+# 订阅后台任务默认设置；可通过 config.json 的 subscriptions 块覆盖。
+SUBSCRIPTIONS_DEFAULTS: dict[str, Any] = {
+    "auto_update_enabled": True,
+    "auto_update_check_interval": 60.0,
+    "auto_update_retry_delay": 60.0,
+    "snapshot_interval": 300.0,
 }
 
 
@@ -84,6 +104,8 @@ class MonitorSettings:
     explicit_secret: str | None = field(default=None, repr=False)
     config_path: Path | None = None
     guard: dict[str, Any] = field(default_factory=dict)
+    alerts: dict[str, Any] = field(default_factory=dict)
+    subscriptions: dict[str, Any] = field(default_factory=dict)
 
 
 # ---------------------------------------------------------------------------
@@ -230,6 +252,69 @@ def _validate_app_config(raw: Any, config_path: Path) -> dict[str, Any]:
             result[key] = value
         elif key == "guard":
             result[key] = _validate_guard_config(value, config_path)
+        elif key == "alerts":
+            result[key] = _validate_alerts_config(value, config_path)
+        elif key == "subscriptions":
+            result[key] = _validate_subscriptions_config(value, config_path)
+    return result
+
+
+def _validate_number(
+    section: str, key: str, value: Any, low: float, high: float, config_path: Path, *, integer: bool = False
+) -> float | int:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        kind = "整数" if integer else "数字"
+        raise ConfigError(f"配置项 {section}.{key} 必须是{kind}：{config_path}")
+    if integer and not isinstance(value, int):
+        raise ConfigError(f"配置项 {section}.{key} 必须是整数：{config_path}")
+    if not low <= float(value) <= high:
+        raise ConfigError(f"配置项 {section}.{key} 必须在 {low:g} 到 {high:g} 之间：{config_path}")
+    return value if integer else float(value)
+
+
+def _validate_bool(section: str, key: str, value: Any, config_path: Path) -> bool:
+    if not isinstance(value, bool):
+        raise ConfigError(f"配置项 {section}.{key} 必须是布尔值：{config_path}")
+    return value
+
+
+def _validate_alerts_config(raw: Any, config_path: Path) -> dict[str, Any]:
+    """校验 config.json 的 alerts 配置块。"""
+    if not isinstance(raw, dict):
+        raise ConfigError(f"配置项 alerts 必须是 JSON 对象：{config_path}")
+    unknown = sorted(set(raw) - set(ALERTS_DEFAULTS))
+    if unknown:
+        raise ConfigError(f"配置项 alerts 包含未知字段 {', '.join(unknown)}：{config_path}")
+    result: dict[str, Any] = {}
+    for key, value in raw.items():
+        if value is None:
+            continue
+        if key in ("enabled", "notify_guard", "notify_actions", "system_notifications"):
+            result[key] = _validate_bool("alerts", key, value, config_path)
+        elif key == "low_quota_ratio":
+            result[key] = _validate_number("alerts", key, value, 0.01, 0.9, config_path)
+        elif key == "expire_days":
+            result[key] = _validate_number("alerts", key, value, 1, 60, config_path, integer=True)
+    return result
+
+
+def _validate_subscriptions_config(raw: Any, config_path: Path) -> dict[str, Any]:
+    """校验 config.json 的 subscriptions 配置块。"""
+    if not isinstance(raw, dict):
+        raise ConfigError(f"配置项 subscriptions 必须是 JSON 对象：{config_path}")
+    unknown = sorted(set(raw) - set(SUBSCRIPTIONS_DEFAULTS))
+    if unknown:
+        raise ConfigError(f"配置项 subscriptions 包含未知字段 {', '.join(unknown)}：{config_path}")
+    result: dict[str, Any] = {}
+    for key, value in raw.items():
+        if value is None:
+            continue
+        if key == "auto_update_enabled":
+            result[key] = _validate_bool("subscriptions", key, value, config_path)
+        elif key in ("auto_update_check_interval", "auto_update_retry_delay"):
+            result[key] = _validate_number("subscriptions", key, value, 5, 3600, config_path)
+        elif key == "snapshot_interval":
+            result[key] = _validate_number("subscriptions", key, value, 30, 86400, config_path)
     return result
 
 
@@ -358,6 +443,10 @@ def resolve_settings(args: Any | None = None) -> MonitorSettings:
 
     guard = dict(GUARD_DEFAULTS)
     guard.update(file_cfg.get("guard") or {})
+    alerts = dict(ALERTS_DEFAULTS)
+    alerts.update(file_cfg.get("alerts") or {})
+    subscriptions = dict(SUBSCRIPTIONS_DEFAULTS)
+    subscriptions.update(file_cfg.get("subscriptions") or {})
 
     return MonitorSettings(
         data_dir=data_dir,
@@ -372,6 +461,8 @@ def resolve_settings(args: Any | None = None) -> MonitorSettings:
         explicit_secret=secret,
         config_path=config_path,
         guard=guard,
+        alerts=alerts,
+        subscriptions=subscriptions,
     )
 
 

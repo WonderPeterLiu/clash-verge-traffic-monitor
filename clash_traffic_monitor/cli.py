@@ -28,6 +28,8 @@ from .config import (
 )
 from .guard import GuardError, ProxyGuard
 from .instance import SingleInstanceLock, notify_show_request
+from .notifications import AlertCenter
+from .profiles import ProfilesService
 from .storage import Storage, StorageError, StorageStats
 from .subscriptions import load_subscription_index
 from .system_control import MacSystemController
@@ -194,13 +196,32 @@ def _guard_thread(guard: ProxyGuard, stop_event: threading.Event) -> None:
         logger.exception("代理守护线程异常退出")
 
 
-def _create_guard(settings: MonitorSettings, storage: Storage) -> ProxyGuard | None:
+def _create_guard(settings: MonitorSettings, storage: Storage, alerts: Any | None = None) -> ProxyGuard | None:
     """创建代理守护；平台不支持或初始化失败时返回 None（流量统计照常运行）。"""
     try:
-        return ProxyGuard(settings, storage)
+        return ProxyGuard(settings, storage, alerts=alerts)
     except GuardError as exc:
         logger.warning("代理守护不可用，仅运行流量统计：%s", exc)
         return None
+
+
+def _create_profiles(
+    settings: MonitorSettings, storage: Storage | None = None, alerts: Any | None = None
+) -> ProfilesService | None:
+    """创建订阅管理服务；Clash Verge 配置目录缺失时服务仍会返回 unavailable 状态。"""
+    try:
+        return ProfilesService(settings, storage=storage, alerts=alerts)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("订阅管理不可用：%s", exc)
+        return None
+
+
+def _create_alerts(settings: MonitorSettings, storage: Storage) -> AlertCenter:
+    try:
+        return AlertCenter(settings, storage)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("提醒模块初始化失败，使用默认设置：%s", exc)
+        return AlertCenter(MonitorSettings(data_dir=settings.data_dir, db_path=settings.db_path), storage)
 
 
 def _warn_if_public(settings: MonitorSettings) -> None:
@@ -231,9 +252,12 @@ def cmd_collect(settings: MonitorSettings) -> int:
 def cmd_run(settings: MonitorSettings, *, open_browser: bool) -> int:
     storage = Storage(settings.db_path)
     guard: ProxyGuard | None = None
+    profiles: ProfilesService | None = None
     try:
-        guard = _create_guard(settings, storage)
-        server = create_server(settings, storage, guard=guard)
+        alerts = _create_alerts(settings, storage)
+        guard = _create_guard(settings, storage, alerts)
+        profiles = _create_profiles(settings, storage=storage, alerts=alerts)
+        server = create_server(settings, storage, guard=guard, profiles=profiles, alerts=alerts)
     except Exception:
         storage.close()
         raise
@@ -247,12 +271,17 @@ def cmd_run(settings: MonitorSettings, *, open_browser: bool) -> int:
             target=_guard_thread, args=(guard, stop_event), name="guard", daemon=True
         )
         guard_thread.start()
+    if profiles is not None:
+        profiles.start_scheduler(stop_event)
     url = dashboard_url(settings)
     _warn_if_public(settings)
     print(f"流量看板已启动：{url}", flush=True)
     if guard is not None:
         state_desc = "监测已关闭（guard.enabled=false）" if not guard.enabled else f"每 {guard.interval:g} 秒检测一次，仅手动操作"
         print(f"代理守护：{state_desc}。", flush=True)
+    if profiles is not None:
+        auto_desc = "已开启（Clash Verge 未运行时生效）" if profiles.auto_update_enabled else "已关闭"
+        print(f"订阅后台任务：自动更新{auto_desc}，每 {profiles.auto_update_check_interval:g} 秒检查一次。", flush=True)
     if settings.clash_dir is None:
         print("提示：尚未找到 Clash Verge 配置目录，看板先展示历史数据；采集线程会自动重试。", flush=True)
     print("按 Ctrl+C 停止采集与看板。", flush=True)
@@ -264,6 +293,8 @@ def cmd_run(settings: MonitorSettings, *, open_browser: bool) -> int:
         pass
     finally:
         stop_event.set()
+        if profiles is not None:
+            profiles.stop_scheduler(timeout=2.0)
         if guard is not None:
             guard.wake()
         thread.join(timeout=6.0)
@@ -279,11 +310,17 @@ def cmd_run(settings: MonitorSettings, *, open_browser: bool) -> int:
 
 def cmd_serve(settings: MonitorSettings, *, open_browser: bool) -> int:
     storage = Storage(settings.db_path)
+    profiles: ProfilesService | None = None
+    stop_event = threading.Event()
     try:
-        server = create_server(settings, storage)
+        alerts = _create_alerts(settings, storage)
+        profiles = _create_profiles(settings, storage=storage, alerts=alerts)
+        server = create_server(settings, storage, profiles=profiles, alerts=alerts)
     except Exception:
         storage.close()
         raise
+    if profiles is not None:
+        profiles.start_scheduler(stop_event)
     url = dashboard_url(settings)
     _warn_if_public(settings)
     print(f"流量看板已启动（仅展示已有数据）：{url}", flush=True)
@@ -297,6 +334,9 @@ def cmd_serve(settings: MonitorSettings, *, open_browser: bool) -> int:
     except KeyboardInterrupt:
         pass
     finally:
+        stop_event.set()
+        if profiles is not None:
+            profiles.stop_scheduler(timeout=2.0)
         server.server_close()
         storage.close()
         print("看板已停止。", flush=True)
@@ -340,6 +380,8 @@ def cmd_app(settings: MonitorSettings, *, hidden: bool = False, start_window: bo
     collector_thread: threading.Thread | None = None
     guard: ProxyGuard | None = None
     guard_thread: threading.Thread | None = None
+    profiles: ProfilesService | None = None
+    alerts: AlertCenter | None = None
     web_thread: threading.Thread | None = None
     stop_event = threading.Event()
     show_event = threading.Event()
@@ -351,6 +393,8 @@ def cmd_app(settings: MonitorSettings, *, hidden: bool = False, start_window: bo
             return
         cleaned = True
         stop_event.set()
+        if profiles is not None:
+            profiles.stop_scheduler(timeout=2.0)
         if guard is not None:
             guard.wake()
         if collector_thread is not None:
@@ -382,8 +426,10 @@ def cmd_app(settings: MonitorSettings, *, hidden: bool = False, start_window: bo
 
         run_settings = replace(settings, web_host="127.0.0.1", web_port=0)
         storage = Storage(run_settings.db_path)
-        guard = _create_guard(run_settings, storage)
-        server = create_server(run_settings, storage, guard=guard)
+        alerts = _create_alerts(run_settings, storage)
+        guard = _create_guard(run_settings, storage, alerts)
+        profiles = _create_profiles(run_settings, storage=storage, alerts=alerts)
+        server = create_server(run_settings, storage, guard=guard, profiles=profiles, alerts=alerts)
         port = int(server.server_address[1])
         url = format_dashboard_url("127.0.0.1", port)
         collector = Collector(run_settings, storage)
@@ -396,6 +442,8 @@ def cmd_app(settings: MonitorSettings, *, hidden: bool = False, start_window: bo
                 target=_guard_thread, args=(guard, stop_event), name="guard", daemon=True
             )
             guard_thread.start()
+        if profiles is not None:
+            profiles.start_scheduler(stop_event)
         web_thread = threading.Thread(
             target=server.serve_forever, kwargs={"poll_interval": 0.3}, name="web", daemon=True
         )
@@ -457,6 +505,7 @@ def cmd_app(settings: MonitorSettings, *, hidden: bool = False, start_window: bo
                 wake_callback=collector.request_rediscover,
                 guard_status_provider=guard_status_provider,
                 guard_action=guard_action,
+                alert_provider=alerts.menubar_summary if alerts is not None else None,
                 show_on_start=not hidden and not start_window,
                 show_window_on_start=start_window,
             )

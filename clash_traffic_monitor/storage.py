@@ -79,6 +79,29 @@ CREATE TABLE IF NOT EXISTS guard_events (
     detail_json TEXT NOT NULL DEFAULT '{}'
 );
 CREATE INDEX IF NOT EXISTS idx_guard_events_at ON guard_events (at_ms);
+
+CREATE TABLE IF NOT EXISTS subscription_snapshots (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    uid         TEXT NOT NULL,
+    at_ms       INTEGER NOT NULL,
+    used        INTEGER NOT NULL CHECK (used >= 0),
+    total       INTEGER NOT NULL CHECK (total >= 0),
+    expire      INTEGER NOT NULL DEFAULT 0,
+    UNIQUE(uid, at_ms)
+);
+CREATE INDEX IF NOT EXISTS idx_sub_snapshots_uid_at ON subscription_snapshots (uid, at_ms);
+
+CREATE TABLE IF NOT EXISTS notifications (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    at_ms       INTEGER NOT NULL,
+    kind        TEXT NOT NULL,
+    level       TEXT NOT NULL DEFAULT 'info' CHECK (level IN ('info', 'warn', 'err')),
+    title       TEXT NOT NULL,
+    message     TEXT NOT NULL,
+    dedupe_key  TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_notifications_at ON notifications (at_ms);
+CREATE INDEX IF NOT EXISTS idx_notifications_dedupe ON notifications (dedupe_key, at_ms);
 """
 
 _UPSERT_SQL = """
@@ -270,6 +293,12 @@ class Storage:
                         "DELETE FROM connections WHERE active = 0 AND last_seen_at < ?", (cutoff,)
                     )
                     self._conn.execute("DELETE FROM guard_events WHERE at_ms < ?", (cutoff,))
+                    self._conn.execute("DELETE FROM subscription_snapshots WHERE at_ms < ?", (cutoff,))
+                    self._conn.execute("DELETE FROM notifications WHERE at_ms < ?", (cutoff,))
+                    self._conn.execute(
+                        "DELETE FROM notifications WHERE id NOT IN "
+                        "(SELECT id FROM notifications ORDER BY id DESC LIMIT 500)"
+                    )
                     return int(cursor.rowcount)
             except sqlite3.Error as exc:
                 raise StorageError(f"清理历史记录失败：{exc}") from exc
@@ -382,6 +411,139 @@ class Storage:
                 }
             )
         return events
+
+    # ------------------------------------------------------------------
+    # 订阅流量快照
+    # ------------------------------------------------------------------
+
+    def add_subscription_snapshots(
+        self, rows: Iterable[tuple[str, int, int, int]], at_ms: int | None = None
+    ) -> int:
+        """记录订阅流量快照 (uid, used, total, expire)；同一 uid + 毫秒时间只保留一条。"""
+        ts = _now_ms() if at_ms is None else int(at_ms)
+        payload = [
+            (str(uid), ts, max(0, int(used)), max(0, int(total)), max(0, int(expire)))
+            for uid, used, total, expire in rows
+        ]
+        if not payload:
+            return 0
+        with self._lock:
+            if self._conn is None:
+                raise StorageError("数据库已关闭")
+            try:
+                with self._conn:
+                    before = int(self._conn.execute("SELECT COUNT(*) FROM subscription_snapshots").fetchone()[0])
+                    self._conn.executemany(
+                        "INSERT OR IGNORE INTO subscription_snapshots (uid, at_ms, used, total, expire) "
+                        "VALUES (?, ?, ?, ?, ?)",
+                        payload,
+                    )
+                    after = int(self._conn.execute("SELECT COUNT(*) FROM subscription_snapshots").fetchone()[0])
+                    return after - before
+            except sqlite3.Error as exc:
+                raise StorageError(f"写入订阅流量快照失败：{exc}") from exc
+
+    def subscription_snapshots(
+        self, since_ms: int | None = None, uid: str | None = None, limit: int = 5000
+    ) -> list[dict[str, Any]]:
+        """按时间升序返回订阅流量快照。"""
+        size = max(1, min(20000, int(limit)))
+        clauses: list[str] = []
+        params: list[Any] = []
+        if since_ms is not None:
+            clauses.append("at_ms >= ?")
+            params.append(int(since_ms))
+        if uid is not None:
+            clauses.append("uid = ?")
+            params.append(str(uid))
+        where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
+        sql = (
+            "SELECT uid, at_ms, used, total, expire FROM subscription_snapshots"
+            + where
+            + " ORDER BY at_ms ASC, id ASC LIMIT ?"
+        )
+        params.append(size)
+        with self.reading() as conn:
+            rows = conn.execute(sql, params).fetchall()
+        return [
+            {
+                "uid": str(row["uid"]),
+                "at_ms": int(row["at_ms"]),
+                "used": int(row["used"]),
+                "total": int(row["total"]),
+                "expire": int(row["expire"]),
+            }
+            for row in rows
+        ]
+
+    # ------------------------------------------------------------------
+    # 提醒记录
+    # ------------------------------------------------------------------
+
+    def add_notification(
+        self,
+        kind: str,
+        level: str,
+        title: str,
+        message: str,
+        dedupe_key: str = "",
+        at_ms: int | None = None,
+    ) -> dict[str, Any]:
+        ts = _now_ms() if at_ms is None else int(at_ms)
+        safe_level = level if level in ("info", "warn", "err") else "info"
+        with self._lock:
+            if self._conn is None:
+                raise StorageError("数据库已关闭")
+            try:
+                with self._conn:
+                    cursor = self._conn.execute(
+                        "INSERT INTO notifications (at_ms, kind, level, title, message, dedupe_key) "
+                        "VALUES (?, ?, ?, ?, ?, ?)",
+                        (ts, str(kind), safe_level, str(title), str(message), str(dedupe_key or "")),
+                    )
+                    new_id = int(cursor.lastrowid)
+            except sqlite3.Error as exc:
+                raise StorageError(f"写入提醒记录失败：{exc}") from exc
+        return {
+            "id": new_id,
+            "at_ms": ts,
+            "kind": str(kind),
+            "level": safe_level,
+            "title": str(title),
+            "message": str(message),
+        }
+
+    def recent_notifications(self, limit: int = 20) -> list[dict[str, Any]]:
+        """返回最近的提醒（新 → 旧），不包含内部去重键。"""
+        size = max(1, min(200, int(limit)))
+        with self.reading() as conn:
+            rows = conn.execute(
+                "SELECT id, at_ms, kind, level, title, message FROM notifications "
+                "ORDER BY id DESC LIMIT ?",
+                (size,),
+            ).fetchall()
+        return [
+            {
+                "id": int(row["id"]),
+                "at_ms": int(row["at_ms"]),
+                "kind": str(row["kind"]),
+                "level": str(row["level"]),
+                "title": str(row["title"]),
+                "message": str(row["message"]),
+            }
+            for row in rows
+        ]
+
+    def last_notification_at(self, dedupe_key: str) -> int | None:
+        if not dedupe_key:
+            return None
+        with self.reading() as conn:
+            row = conn.execute(
+                "SELECT MAX(at_ms) AS latest FROM notifications WHERE dedupe_key = ?", (str(dedupe_key),)
+            ).fetchone()
+        if row is None or row["latest"] is None:
+            return None
+        return int(row["latest"])
 
     # ------------------------------------------------------------------
     # 概览

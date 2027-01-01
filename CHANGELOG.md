@@ -1,5 +1,21 @@
 # 更新日志
 
+## [Unreleased]
+
+### 新增
+
+- **订阅流量历史与预测**：新增 `subscription_snapshots` 表，每次读取或更新订阅时记录 `used / total / expire` 快照（数值变化立即写，否则至少间隔 `subscriptions.snapshot_interval` 秒）；`usage_forecast` 基于近 7 天快照计算日均消耗与「预计可用 N 天」，订阅卡片展示近 30 天 SVG 消耗曲线；`/api/subscriptions` 返回 `forecast / low_quota / expiring_soon`，余量不足与即将到期以徽章与进度条警示显示。
+- **提醒与系统通知**：新增 `notifications.py`（`AlertCenter`）与 `notifications` 表，支持订阅余量不足（12 小时冷却）、即将到期（24 小时）、代理状态正常↔异常（10 分钟）、代理 / 订阅动作结果与自动更新失败提醒；去重冷却跨重启生效；可选 macOS 通知中心弹窗（`osascript`）；监控面板新增「提醒」卡，菜单栏在存在 24 小时内警告时显示 `⚠` 与最新标题；新增 `GET /api/notifications`；配置新增 `alerts` 块（阈值、开关、通知渠道）。
+- **订阅自动更新调度**：后台线程按 `subscriptions.auto_update_check_interval` 巡检，对 `allow_auto_update=true` 且到期的远程订阅自动更新；仅在 Clash Verge 未运行时写盘（GUI 运行期间跳过）；失败自动重试一次，再次失败提醒并退避 30 分钟；复用订阅写锁；配置新增 `subscriptions` 块。`run` / `serve` / `app` 均启动调度线程（`app` 退出时停止）。
+- **备份与恢复**：`GET /api/subscriptions` 返回 `backups` 列表（目标、类型、时间、大小）；`POST /api/subscriptions/action` 新增 `restore` 动作（需 `confirm: true`，校验备份名与内容，恢复前再次备份当前配置，沿用退出 → 原子写 → 重启流程）；订阅管理视图底部新增「备份与恢复」面板与两段式确认按钮；新错误码 `bad_backup` / `restore_failed`。
+- **配置与菜单栏**：`config.json` 支持 `alerts`（`enabled`、`low_quota_ratio`、`expire_days`、`notify_guard`、`notify_actions`、`system_notifications`）与 `subscriptions`（`auto_update_enabled`、`auto_update_check_interval`、`auto_update_retry_delay`、`snapshot_interval`），未知字段与越界值在启动时报错；菜单栏 `format_status` 支持提醒标记与悬停摘要。
+- **测试**：新增 `tests/test_notifications.py`（21 例）、`tests/test_profiles_ext.py`（30 例）、`tests/test_alert_integration.py`（4 例），`tests/test_profiles_web.py` 扩展至 14 例，全部单元测试共 348 例；在临时数据目录 + 真实数据库副本上用无头 Chromium 完成新界面只读自检（7 张监控卡片、预测曲线、备份面板、恢复待确认态、桌面与 390px 无横向溢出、无 JS 错误）。
+- **订阅管理**：看板「订阅管理」视图读取 Clash Verge 的 `profiles.yaml` 与 `profiles/*.yaml`，展示每个订阅的名称、来源主机、节点 / 策略组、当前节点、已用 / 总量 / 剩余流量、到期与更新时间；支持新增订阅（名称 + 订阅地址 + 可选 User-Agent）、更新订阅、设为当前、删除订阅（两段式确认）与解析异常提示。写盘流程：按需退出 Clash Verge GUI → 备份 `profiles.yaml` 与订阅文件到 `<数据目录>/profile-backups/`（保留最近 20 份）→ 原子写 → 重新启动 GUI 并等待就绪；GUI 未运行时只写盘并提示下次启动生效。
+- **监控面板与视图导航**：看板新增「监控面板 / 订阅管理 / 流量看板」三视图导航（`aria-current`、`localStorage` 记住上次视图）；监控面板聚合采集状态、当前订阅与当前节点、代理守护摘要、当前筛选范围的流量概览、各订阅余量进度条与最近代理 / 订阅操作动态，并提供快捷入口。
+- **Web API**：新增 `GET /api/subscriptions`（脱敏订阅快照，绝不返回订阅地址原文）与 `POST /api/subscriptions/action`（`add` / `update` / `activate` / `delete`，与 `POST /api/proxy/action` 共用令牌、同源、`Content-Type`、体积校验）；后台执行、结果经 `last_action` 轮询，错误码 `busy → 409`、`unavailable → 503`、其余 `400`（附 `code`）。
+- **安全与隐私**：订阅地址（含访问令牌）不写入日志、数据库、看板响应或页面，接口只返回 `url_host`；新增订阅默认不切换为当前；当前订阅不可删除；页脚隐私说明补充订阅管理的写入边界。
+- **测试**：新增 `tests/test_profiles.py`（35 例）与 `tests/test_profiles_web.py`（10 例），全部单元测试共 290 例；在真实 Clash Verge 配置与数据库副本上完成只读端到端自检（无头 Chromium，桌面与 390px 移动端三视图无横向溢出、无 JS 错误）。
+
 ## [1.0.0] - 2026-12-30
 
 首个公开版本。

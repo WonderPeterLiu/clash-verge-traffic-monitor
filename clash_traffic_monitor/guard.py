@@ -251,9 +251,11 @@ class ProxyGuard:
         *,
         controller: Any | None = None,
         client_factory: Callable[[], Any] | None = None,
+        alerts: Any | None = None,
     ):
         self.settings = settings
         self.storage = storage
+        self.alerts = alerts
         guard_cfg = dict(GUARD_DEFAULTS)
         guard_cfg.update(settings.guard or {})
         self.enabled = bool(guard_cfg.get("enabled", True))
@@ -621,6 +623,7 @@ class ProxyGuard:
             if persist:
                 self._persist_snapshot(snapshot)
             if level != self._last_level:
+                prev_level = self._last_level
                 logger.info(
                     "代理状态：%s（vpn_on=%s online=%s 端口=%s 系统代理=%s 节点=%s）",
                     summary,
@@ -631,6 +634,11 @@ class ProxyGuard:
                     current or "—",
                 )
                 self._last_level = level
+                if self.alerts is not None and prev_level is not None:
+                    try:
+                        self.alerts.handle_guard_level(prev_level, snapshot)
+                    except Exception:  # noqa: BLE001
+                        logger.warning("记录代理状态提醒失败", exc_info=False)
             return copy.deepcopy(snapshot)
 
     def _persist_snapshot(self, snapshot: dict[str, Any]) -> None:
@@ -755,6 +763,11 @@ class ProxyGuard:
                 self._snapshot["suppressed"] = self._suppressed
         self._persist_snapshot(self._snapshot)
         logger.info("代理操作 %s：%s（%s）", kind, "成功" if result.ok else "失败", result.message)
+        if self.alerts is not None:
+            try:
+                self.alerts.handle_guard_action(kind, result, source)
+            except Exception:  # noqa: BLE001
+                logger.warning("记录代理操作提醒失败", exc_info=False)
 
     def _run_and_finish(self, kind: str, source: str) -> GuardActionResult:
         try:

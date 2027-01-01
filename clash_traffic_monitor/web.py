@@ -18,6 +18,8 @@ from urllib.parse import parse_qs, urlsplit
 from .analytics import Analytics, AnalyticsError, local_timezone, parse_limit, resolve_filters
 from .config import GUARD_DEFAULTS, MonitorSettings, __version__
 from .guard import GuardError, default_proxy_status
+from .notifications import AlertCenter
+from .profiles import ProfilesError
 from .storage import Storage, StorageError
 
 logger = logging.getLogger(__name__)
@@ -193,6 +195,8 @@ class MonitorHTTPServer(ThreadingHTTPServer):
         settings: MonitorSettings,
         index_html: bytes,
         guard: Any | None = None,
+        profiles: Any | None = None,
+        alerts: Any | None = None,
         csrf_token: str | None = None,
     ):
         self.analytics = analytics
@@ -200,6 +204,8 @@ class MonitorHTTPServer(ThreadingHTTPServer):
         self.settings = settings
         self.index_html = index_html
         self.guard = guard
+        self.profiles = profiles
+        self.alerts = alerts or AlertCenter(settings, storage)
         self.csrf_token = csrf_token or secrets.token_urlsafe(24)
         super().__init__(server_address, handler_cls)
 
@@ -278,6 +284,12 @@ class DashboardHandler(BaseHTTPRequestHandler):
             if path == "/api/proxy/status":
                 self._json(200, build_proxy_status(self.server.storage, self.server.guard))
                 return
+            if path == "/api/subscriptions":
+                self._json(200, self._subscriptions_status())
+                return
+            if path == "/api/notifications":
+                self._json(200, self._notifications_payload())
+                return
             if path == "/api/options":
                 self._json(200, self.server.analytics.options())
                 return
@@ -336,6 +348,40 @@ class DashboardHandler(BaseHTTPRequestHandler):
             except (BrokenPipeError, ConnectionResetError):
                 return
 
+    def _subscriptions_status(self) -> dict[str, Any]:
+        service = self.server.profiles
+        if service is None:
+            return {
+                "available": False,
+                "reason": "订阅管理未启用：未找到 Clash Verge 配置目录",
+                "current_uid": None,
+                "clash_running": False,
+                "profiles": [],
+                "backups": [],
+                "alerts": {},
+                "auto_update": {"enabled": False, "running": False},
+                "busy": False,
+                "action": None,
+                "last_action": None,
+                "generated_at": _now_ms(),
+            }
+        return service.status()
+
+    def _notifications_payload(self) -> dict[str, Any]:
+        alerts = self.server.alerts
+        if alerts is None:
+            return {"enabled": False, "items": [], "generated_at": _now_ms()}
+        try:
+            items = alerts.list_notifications(30)
+        except Exception:  # noqa: BLE001
+            logger.warning("读取提醒列表失败", exc_info=False)
+            items = []
+        return {
+            "enabled": bool(getattr(alerts, "enabled", True)),
+            "items": items,
+            "generated_at": _now_ms(),
+        }
+
     def _method_not_allowed(self) -> None:
         self._send(
             405,
@@ -375,25 +421,25 @@ class DashboardHandler(BaseHTTPRequestHandler):
             return None, 400, "请求体必须是 JSON 对象"
         return data, 200, None
 
-    def _handle_proxy_action(self) -> None:
+    def _validate_write_request(self) -> tuple[dict[str, Any] | None, int, str | None]:
+        """校验所有写接口共用的安全条件：会话令牌、来源、Sec-Fetch-Site、Content-Type 与 JSON 请求体。"""
         token = self.headers.get("X-CVTM-Token") or ""
         expected = self.server.csrf_token
         if not token or not expected or not hmac.compare_digest(token, expected):
-            self._json(403, {"error": "请求校验失败：缺少或无效的 X-CVTM-Token"})
-            return
+            return None, 403, "请求校验失败：缺少或无效的 X-CVTM-Token"
         origin = self.headers.get("Origin")
         if origin is not None and origin.strip() not in self._action_allowed_origins():
-            self._json(403, {"error": "请求来源不被允许"})
-            return
+            return None, 403, "请求来源不被允许"
         fetch_site = (self.headers.get("Sec-Fetch-Site") or "").strip().lower()
         if fetch_site and fetch_site not in ("same-origin", "none"):
-            self._json(403, {"error": "请求来源不被允许"})
-            return
+            return None, 403, "请求来源不被允许"
         content_type = (self.headers.get("Content-Type") or "").split(";")[0].strip().lower()
         if content_type != "application/json":
-            self._json(415, {"error": "Content-Type 必须为 application/json"})
-            return
-        data, status, error = self._read_json_body()
+            return None, 415, "Content-Type 必须为 application/json"
+        return self._read_json_body()
+
+    def _handle_proxy_action(self) -> None:
+        data, status, error = self._validate_write_request()
         if data is None:
             self._json(status, {"error": error or "请求体无效"})
             return
@@ -418,13 +464,42 @@ class DashboardHandler(BaseHTTPRequestHandler):
             return
         self._json(202, {"accepted": True, "action": action})
 
+    def _handle_subscription_action(self) -> None:
+        data, status, error = self._validate_write_request()
+        if data is None:
+            self._json(status, {"error": error or "请求体无效"})
+            return
+        service = self.server.profiles
+        if service is None:
+            self._json(503, {"error": "订阅管理未启用：未找到 Clash Verge 配置目录"})
+            return
+        action = str(data.get("action") or "").strip()
+        if action not in ("add", "update", "activate", "delete", "restore"):
+            self._json(400, {"error": "不支持的订阅操作，仅支持 add / update / activate / delete / restore"})
+            return
+        try:
+            service.start_action(action, data, source="web")
+        except ProfilesError as exc:
+            if exc.code == "busy":
+                code = 409
+            elif exc.code == "unavailable":
+                code = 503
+            else:
+                code = 400
+            self._json(code, {"error": str(exc), "code": exc.code})
+            return
+        self._json(202, {"accepted": True, "action": action})
+
     def do_POST(self) -> None:  # noqa: N802
         parsed = urlsplit(self.path)
-        if parsed.path != "/api/proxy/action":
+        if parsed.path not in ("/api/proxy/action", "/api/subscriptions/action"):
             self._method_not_allowed()
             return
         try:
-            self._handle_proxy_action()
+            if parsed.path == "/api/subscriptions/action":
+                self._handle_subscription_action()
+            else:
+                self._handle_proxy_action()
         except StorageError as exc:
             logger.error("代理操作写入本地数据失败：%s", exc)
             self._json(503, {"error": "本地数据存储暂时不可用，请稍后重试"})
@@ -445,7 +520,13 @@ class DashboardHandler(BaseHTTPRequestHandler):
     do_DELETE = _method_not_allowed  # noqa: N815
 
 
-def create_server(settings: MonitorSettings, storage: Storage, guard: Any | None = None) -> MonitorHTTPServer:
+def create_server(
+    settings: MonitorSettings,
+    storage: Storage,
+    guard: Any | None = None,
+    profiles: Any | None = None,
+    alerts: Any | None = None,
+) -> MonitorHTTPServer:
     """构建看板服务器（端口占用等错误转换为 WebServerError）。"""
     try:
         index_html = STATIC_INDEX.read_bytes()
@@ -461,6 +542,8 @@ def create_server(settings: MonitorSettings, storage: Storage, guard: Any | None
             settings=settings,
             index_html=index_html,
             guard=guard,
+            profiles=profiles,
+            alerts=alerts,
         )
     except OSError as exc:
         raise WebServerError(
