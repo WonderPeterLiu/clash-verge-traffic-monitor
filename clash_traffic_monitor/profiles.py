@@ -746,6 +746,13 @@ class ProfilesService:
             result["finished_at"] = _now_ms()
             if source == "auto" and action == "update":
                 retrying = self._handle_auto_result(result)
+            # 提醒落库必须在释放动作锁之前完成：空闲（锁已释放）即代表提醒已写入，
+            # 避免观察线程在释放与提醒之间看到不一致状态。
+            if self.alerts is not None and not retrying:
+                try:
+                    self.alerts.handle_action_result(result)
+                except Exception:  # noqa: BLE001
+                    logger.warning("记录订阅操作提醒失败", exc_info=False)
             with self._state_lock:
                 self._last_action = result
                 self._action = None
@@ -754,11 +761,6 @@ class ProfilesService:
             logger.info("订阅操作成功：%s（%s）", action, result.get("name") or result.get("uid") or "")
         else:
             logger.warning("订阅操作失败：%s（%s）：%s", action, result.get("code"), result.get("message"))
-        if self.alerts is not None and not retrying:
-            try:
-                self.alerts.handle_action_result(result)
-            except Exception:  # noqa: BLE001
-                logger.warning("记录订阅操作提醒失败", exc_info=False)
         return result
 
     # ------------------------------------------------------------------
