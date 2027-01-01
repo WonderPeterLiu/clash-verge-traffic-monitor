@@ -24,6 +24,7 @@ from typing import Any, Callable
 from .clash_api import ClashAPIError, ClashClient, ClashControllerError, discover_controller
 from .config import (
     GUARD_DEFAULTS,
+    GUARD_POLICY_DEFAULTS,
     ClashEndpoint,
     ConfigError,
     MonitorSettings,
@@ -275,6 +276,24 @@ class ProxyGuard:
         except (TypeError, ValueError):
             self.override_port = 0
 
+        policy_cfg = dict(GUARD_POLICY_DEFAULTS)
+        policy_cfg.update(guard_cfg.get("policy") or {})
+        self.policy: dict[str, Any] = {
+            "auto_ensure": bool(policy_cfg.get("auto_ensure", True)),
+            "auto_fix": bool(policy_cfg.get("auto_fix", True)),
+            "fix_trigger": policy_cfg.get("fix_trigger")
+            if policy_cfg.get("fix_trigger") in ("offline", "slow", "never")
+            else "slow",
+            "bad_stable_seconds": _safe_timeout(
+                policy_cfg.get("bad_stable_seconds"), 90.0, 0.0, 3600.0
+            ),
+            "fix_cooldown_seconds": _safe_timeout(
+                policy_cfg.get("fix_cooldown_seconds"), 300.0, 30.0, 3600.0
+            ),
+            "max_fixes_per_hour": max(1, min(20, int(policy_cfg.get("max_fixes_per_hour") or 3))),
+            "respect_manual_stop": bool(policy_cfg.get("respect_manual_stop", True)),
+        }
+
         if controller is None:
             if not MacSystemController.is_supported():
                 raise GuardError(
@@ -306,6 +325,8 @@ class ProxyGuard:
         self._action: dict[str, Any] | None = None
         self._file_port: int | None = None
         self._switch_history: list[float] = self._load_switch_history()
+        self._bad_since: float | None = None
+        self._auto_history: list[float] = []
         self._snapshot: dict[str, Any] = default_proxy_status(self.enabled, self._initial_port_hint())
         self._snapshot["hint"] = (
             "尚未完成首次检测。" if self.enabled else "代理守护已关闭（guard.enabled=false）。"
@@ -615,6 +636,7 @@ class ProxyGuard:
             snapshot["level"] = level
             snapshot["summary"] = summary
             snapshot["hint"] = hint
+            snapshot["policy"] = dict(self.policy)
             if ok and self._suppressed:
                 self._suppressed = False
                 snapshot["suppressed"] = False
@@ -657,6 +679,103 @@ class ProxyGuard:
             logger.exception("代理守护采样失败")
 
     # ------------------------------------------------------------------
+    # 自动守护策略
+    # ------------------------------------------------------------------
+
+    def _policy_wants(self, snapshot: dict[str, Any]) -> str:
+        """根据当前快照与策略判定需要的自动动作：ensure / fix / 空。"""
+        policy = self.policy
+        level = snapshot.get("level")
+        if policy["auto_ensure"] and level == "off":
+            if policy["respect_manual_stop"] and self._suppressed:
+                return ""
+            return "ensure"
+        if policy["auto_fix"] and policy["fix_trigger"] != "never":
+            if level == "offline":
+                return "fix"
+            if level == "ok" and policy["fix_trigger"] == "slow":
+                latency = snapshot.get("latency_ms")
+                if isinstance(latency, (int, float)) and latency >= self.latency_threshold_ms:
+                    return "fix"
+        return ""
+
+    def _prune_auto_history(self, now_wall: float) -> None:
+        cutoff = now_wall - 3600.0
+        self._auto_history = [item for item in self._auto_history if item >= cutoff]
+
+    def policy_tick(self) -> None:
+        """每个采样周期调用一次：异常稳定持续后自动 ensure / fix。
+
+        动作复用 start_action（source="auto"），busy / 冷却 / 限流任一不满足则本轮跳过。
+        ensure 与 fix 共用同一份历史：fix_cooldown_seconds 冷却、max_fixes_per_hour
+        每小时上限对两者同时生效，避免 ensure 失败后每个周期无限重试。
+        """
+        if not self.enabled or self._stop_requested():
+            return
+        policy = self.policy
+        if not (policy["auto_ensure"] or policy["auto_fix"]):
+            with self._state_lock:
+                self._bad_since = None
+            return
+        with self._state_lock:
+            if self._action and self._action.get("running"):
+                return
+        try:
+            snapshot = self.status(include_events=False)
+        except Exception:  # noqa: BLE001
+            return
+        kind = self._policy_wants(snapshot)
+        now = self._monotonic()
+        if not kind:
+            with self._state_lock:
+                self._bad_since = None
+            return
+        with self._state_lock:
+            if self._bad_since is None:
+                self._bad_since = now
+                stable_for = 0.0
+            else:
+                stable_for = now - self._bad_since
+        if stable_for < float(policy["bad_stable_seconds"]):
+            return
+        now_wall = self._clock()
+        self._prune_auto_history(now_wall)
+        if self._auto_history:
+            elapsed = now_wall - self._auto_history[-1]
+            if elapsed < float(policy["fix_cooldown_seconds"]):
+                return
+        if len(self._auto_history) >= int(policy["max_fixes_per_hour"]):
+            return
+        try:
+            started = self.start_action(kind, source="auto")
+        except GuardError as exc:
+            if exc.code != "busy":
+                logger.debug("自动守护动作 %s 未执行：%s", kind, exc.message)
+            return
+        if started:
+            self._auto_history.append(self._clock())
+            verb = "切换节点" if kind == "fix" else "开启代理"
+            logger.info("自动守护：异常持续 %.0f 秒，自动%s", stable_for, verb)
+
+    def update_policy(self, patch: dict[str, Any]) -> dict[str, Any]:
+        """热更新守护策略（仅接受已知键，未知键忽略），返回当前策略。"""
+        policy = dict(self.policy)
+        known_bool = ("auto_ensure", "auto_fix", "respect_manual_stop")
+        for key, value in dict(patch or {}).items():
+            if key in known_bool and isinstance(value, bool):
+                policy[key] = value
+            elif key == "fix_trigger" and value in ("offline", "slow", "never"):
+                policy[key] = value
+            elif key == "bad_stable_seconds" and isinstance(value, (int, float)) and not isinstance(value, bool):
+                policy[key] = max(0.0, min(3600.0, float(value)))
+            elif key == "fix_cooldown_seconds" and isinstance(value, (int, float)) and not isinstance(value, bool):
+                policy[key] = max(30.0, min(3600.0, float(value)))
+            elif key == "max_fixes_per_hour" and isinstance(value, int) and not isinstance(value, bool):
+                policy[key] = max(1, min(20, value))
+        self.policy = policy
+        return dict(self.policy)
+
+    # ------------------------------------------------------------------
     # 后台循环
     # ------------------------------------------------------------------
 
@@ -670,6 +789,10 @@ class ProxyGuard:
         try:
             while not stop_event.is_set():
                 self._loop_sample()
+                try:
+                    self.policy_tick()
+                except Exception:  # noqa: BLE001
+                    logger.exception("自动守护策略执行失败")
                 with self._wake_condition:
                     if not stop_event.is_set() and not self._check_pending:
                         self._wake_condition.wait(timeout=self.interval)
@@ -707,6 +830,7 @@ class ProxyGuard:
             data["action"] = copy.deepcopy(self._action)
             data["suppressed"] = self._suppressed
             data["last_action"] = copy.deepcopy(self._last_action)
+        data["policy"] = dict(self.policy)
         if include_events:
             try:
                 events = self.storage.recent_guard_events(MAX_EVENTS_IN_STATUS)

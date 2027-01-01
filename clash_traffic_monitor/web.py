@@ -7,6 +7,7 @@ from __future__ import annotations
 import hmac
 import json
 import logging
+import os
 import secrets
 import sqlite3
 import time
@@ -16,7 +17,7 @@ from typing import Any
 from urllib.parse import parse_qs, urlsplit
 
 from .analytics import Analytics, AnalyticsError, local_timezone, parse_limit, resolve_filters
-from .config import GUARD_DEFAULTS, MonitorSettings, __version__
+from .config import GUARD_DEFAULTS, GUARD_POLICY_DEFAULTS, MonitorSettings, __version__
 from .guard import GuardError, default_proxy_status
 from .notifications import AlertCenter
 from .profiles import ProfilesError
@@ -464,6 +465,86 @@ class DashboardHandler(BaseHTTPRequestHandler):
             return
         self._json(202, {"accepted": True, "action": action})
 
+    def _handle_guard_policy(self) -> None:
+        data, status, error = self._validate_write_request()
+        if data is None:
+            self._json(status, {"error": error or "请求体无效"})
+            return
+        guard = self.server.guard
+        if guard is None:
+            self._json(503, {"error": "代理守护未在运行，请使用 run 或 app 命令启动"})
+            return
+        if not isinstance(data, dict):
+            self._json(400, {"error": "请求体必须是 JSON 对象", "code": "bad_params"})
+            return
+        unknown = sorted(set(data) - set(GUARD_POLICY_DEFAULTS))
+        if unknown:
+            self._json(400, {"error": f"不支持的策略字段：{', '.join(unknown)}", "code": "bad_params"})
+            return
+        for key in ("auto_ensure", "auto_fix", "respect_manual_stop"):
+            if key in data and not isinstance(data[key], bool):
+                self._json(400, {"error": f"策略字段 {key} 必须是布尔值", "code": "bad_params"})
+                return
+        if "fix_trigger" in data and data["fix_trigger"] not in ("offline", "slow", "never"):
+            self._json(
+                400,
+                {"error": "策略字段 fix_trigger 必须是 offline / slow / never 之一", "code": "bad_params"},
+            )
+            return
+        for key, low, high in (
+            ("bad_stable_seconds", 0, 3600),
+            ("fix_cooldown_seconds", 30, 3600),
+        ):
+            if key in data:
+                value = data[key]
+                if isinstance(value, bool) or not isinstance(value, (int, float)) or not low <= value <= high:
+                    self._json(
+                        400,
+                        {"error": f"策略字段 {key} 必须在 {low} 到 {high} 之间", "code": "bad_params"},
+                    )
+                    return
+        if "max_fixes_per_hour" in data:
+            value = data["max_fixes_per_hour"]
+            if isinstance(value, bool) or not isinstance(value, int) or not 1 <= value <= 20:
+                self._json(
+                    400,
+                    {"error": "策略字段 max_fixes_per_hour 必须是 1 到 20 的整数", "code": "bad_params"},
+                )
+                return
+        try:
+            policy = guard.update_policy(data)
+        except Exception:  # noqa: BLE001
+            logger.exception("更新守护策略失败")
+            self._json(500, {"error": "更新守护策略失败"})
+            return
+        self._persist_guard_policy(policy)
+        self._json(200, {"policy": policy})
+
+    def _persist_guard_policy(self, policy: dict[str, Any]) -> None:
+        """把当前策略写回 config.json（guard.policy 块），失败仅记录日志。"""
+        settings = self.server.settings
+        path = settings.config_path if settings.config_path is not None else settings.data_dir / "config.json"
+        try:
+            path = Path(path).expanduser()
+            raw: dict[str, Any] = {}
+            if path.is_file():
+                try:
+                    loaded = json.loads(path.read_text(encoding="utf-8"))
+                    if isinstance(loaded, dict):
+                        raw = loaded
+                except ValueError:
+                    logger.warning("配置文件 %s 不是合法 JSON，跳过策略持久化", path)
+                    return
+            guard_cfg = raw.get("guard")
+            guard_cfg = dict(guard_cfg) if isinstance(guard_cfg, dict) else {}
+            guard_cfg["policy"] = dict(policy)
+            raw["guard"] = guard_cfg
+            tmp = path.with_suffix(path.suffix + ".tmp")
+            tmp.write_text(json.dumps(raw, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+            os.replace(tmp, path)
+        except OSError:
+            logger.warning("写入守护策略到 %s 失败", path, exc_info=False)
+
     def _handle_subscription_action(self) -> None:
         data, status, error = self._validate_write_request()
         if data is None:
@@ -492,12 +573,14 @@ class DashboardHandler(BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:  # noqa: N802
         parsed = urlsplit(self.path)
-        if parsed.path not in ("/api/proxy/action", "/api/subscriptions/action"):
+        if parsed.path not in ("/api/proxy/action", "/api/subscriptions/action", "/api/guard/policy"):
             self._method_not_allowed()
             return
         try:
             if parsed.path == "/api/subscriptions/action":
                 self._handle_subscription_action()
+            elif parsed.path == "/api/guard/policy":
+                self._handle_guard_policy()
             else:
                 self._handle_proxy_action()
         except StorageError as exc:

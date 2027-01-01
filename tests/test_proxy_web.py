@@ -10,11 +10,13 @@ from pathlib import Path
 from clash_traffic_monitor.config import MonitorSettings
 from clash_traffic_monitor.guard import GuardError, default_proxy_status
 from clash_traffic_monitor.storage import Storage
+from clash_traffic_monitor.config import GUARD_POLICY_DEFAULTS
 from clash_traffic_monitor.web import STATIC_INDEX, create_server
 
 
 class FakeGuard:
     def __init__(self) -> None:
+        self.policy = dict(GUARD_POLICY_DEFAULTS)
         self.status_payload = {
             **default_proxy_status(True, 7897),
             "running": True,
@@ -45,6 +47,7 @@ class FakeGuard:
 
     def status(self, include_events: bool = True) -> dict:
         payload = json.loads(json.dumps(self.status_payload))
+        payload["policy"] = dict(self.policy)
         if not include_events:
             payload["events"] = []
         return payload
@@ -59,6 +62,24 @@ class FakeGuard:
             raise GuardError("关闭代理需要二次确认", code="confirm_required")
         self.started.append((kind, bool(confirm), source))
         return True
+
+    def update_policy(self, patch: dict) -> dict:
+        known_bool = ("auto_ensure", "auto_fix", "respect_manual_stop")
+        self.policy_updates.append(dict(patch or {}))
+        policy = dict(getattr(self, "policy", {}) or GUARD_POLICY_DEFAULTS)
+        for key, value in dict(patch or {}).items():
+            if key in known_bool and isinstance(value, bool):
+                policy[key] = value
+            elif key == "fix_trigger" and value in ("offline", "slow", "never"):
+                policy[key] = value
+            elif key == "bad_stable_seconds" and isinstance(value, (int, float)) and not isinstance(value, bool) and 0 <= value <= 3600:
+                policy[key] = float(value)
+            elif key == "fix_cooldown_seconds" and isinstance(value, (int, float)) and not isinstance(value, bool) and 30 <= value <= 3600:
+                policy[key] = float(value)
+            elif key == "max_fixes_per_hour" and isinstance(value, int) and not isinstance(value, bool) and 1 <= value <= 20:
+                policy[key] = value
+        self.policy = policy
+        return dict(policy)
 
 
 class ProxyWebBase(unittest.TestCase):
@@ -415,6 +436,68 @@ class ProxyWebNoGuardTests(ProxyWebBase):
         status, _, raw = self.raw_request("POST", "/api/proxy/action", body=body, headers=headers)
         self.assertEqual(status, 403)
         self.assertIn("X-CVTM-Token", json.loads(raw)["error"])
+
+
+class GuardPolicyWebTests(ProxyWebBase):
+    def setUp(self) -> None:
+        self.start_server()
+        self.guard.policy = dict(GUARD_POLICY_DEFAULTS)
+        self.guard.policy_updates = []
+
+    def tearDown(self) -> None:
+        self.stop_server()
+
+    def post_policy(self, payload: dict | bytes, *, headers: dict[str, str] | None = None) -> tuple[int, dict]:
+        body = payload if isinstance(payload, bytes) else json.dumps(payload).encode("utf-8")
+        status, _, raw = self.raw_request(
+            "POST", "/api/guard/policy", body=body, headers=self.action_headers() if headers is None else headers
+        )
+        try:
+            data = json.loads(raw.decode("utf-8")) if raw else {}
+        except json.JSONDecodeError:
+            data = {"_raw": raw.decode("utf-8", "replace")}
+        return status, data
+
+    def test_update_policy_roundtrip_and_persist(self) -> None:
+        status, data = self.post_policy({"auto_fix": False, "bad_stable_seconds": 120})
+        self.assertEqual(status, 200)
+        self.assertFalse(data["policy"]["auto_fix"])
+        self.assertEqual(data["policy"]["bad_stable_seconds"], 120)
+        self.assertEqual(self.guard.policy_updates, [{"auto_fix": False, "bad_stable_seconds": 120}])
+        # 写回配置文件（无显式配置路径时落到数据目录 config.json）
+        cfg_path = self.settings.config_path or (self.settings.data_dir / "config.json")
+        cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+        self.assertFalse(cfg.get("guard", {}).get("policy", {}).get("auto_fix"))
+
+    def test_policy_status_exposed_in_proxy_status(self) -> None:
+        status, data = self.get_json("/api/proxy/status")
+        self.assertEqual(status, 200)
+        self.assertEqual(data["policy"]["auto_ensure"], True)
+        self.assertEqual(data["policy"]["fix_trigger"], "slow")
+
+    def test_policy_validation_errors(self) -> None:
+        for payload in (
+            {"unknown_key": 1},
+            {"auto_ensure": "yes"},
+            {"fix_trigger": "fast"},
+            {"bad_stable_seconds": -1},
+            {"bad_stable_seconds": 3601},
+            {"fix_cooldown_seconds": 10},
+            {"max_fixes_per_hour": 0},
+            {"max_fixes_per_hour": 2.5},
+        ):
+            status, data = self.post_policy(payload)
+            self.assertEqual(status, 400, msg=str(payload))
+            self.assertEqual(data.get("code"), "bad_params", msg=str(payload))
+        self.assertEqual(self.guard.policy_updates, [])
+
+    def test_policy_requires_token(self) -> None:
+        status, data = self.post_policy({"auto_fix": False}, headers={"Content-Type": "application/json"})
+        self.assertEqual(status, 403)
+
+    def test_policy_other_methods_405(self) -> None:
+        status, _, _ = self.raw_request("GET", "/api/guard/policy")
+        self.assertIn(status, (404, 405))
 
 
 if __name__ == "__main__":

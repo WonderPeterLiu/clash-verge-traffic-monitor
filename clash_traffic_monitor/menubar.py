@@ -143,6 +143,8 @@ def run_app(
     guard_status_provider: Callable[[], dict[str, Any]] | None = None,
     guard_action: Callable[[str], tuple[bool, str]] | None = None,
     alert_provider: Callable[[], dict[str, Any]] | None = None,
+    autostart_provider: Callable[[], dict[str, Any]] | None = None,
+    autostart_toggle: Callable[[], dict[str, Any]] | None = None,
     show_on_start: bool = True,
     show_window_on_start: bool = False,
 ) -> None:
@@ -232,6 +234,15 @@ def run_app(
             item = items.get(key)
             if item is not None:
                 item.setEnabled_(bool(model.get(key)))
+        autostart_item = state.get("autostart_item")
+        if autostart_item is not None:
+            installed = False
+            if autostart_provider is not None:
+                try:
+                    installed = bool((autostart_provider() or {}).get("installed"))
+                except Exception:  # noqa: BLE001
+                    logger.exception("读取开机自启状态失败")
+            autostart_item.setState_(AppKit.NSControlStateValueOn if installed else AppKit.NSControlStateValueOff)
 
     def show_guard_alert(title: str, message: str) -> None:
         try:
@@ -397,6 +408,24 @@ def run_app(
         def guardStop_(self, sender):  # noqa: N802
             perform_guard_action("stop")
 
+        def toggleAutostart_(self, sender):  # noqa: N802
+            if autostart_toggle is None:
+                return
+            result = safe_call(autostart_toggle)
+            if result is not None:
+                ok = bool(result.get("ok"))
+                installed_now = bool(result.get("installed"))
+                if not ok:
+                    show_guard_alert("开机自启设置失败", str(result.get("message") or "未知错误"))
+                else:
+                    show_guard_alert(
+                        "开机自启已启用" if installed_now else "开机自启已关闭",
+                        "登录后自动启动菜单栏应用。"
+                        if installed_now
+                        else "已移除 LaunchAgent，重启后不再自动启动。",
+                    )
+            refresh_guard_menu()
+
         def workspaceDidWake_(self, notification):  # noqa: N802
             safe_call(wake_callback)
 
@@ -448,6 +477,13 @@ def run_app(
             guard_items[key] = item
         state["guard_items"] = guard_items
         menu.addItem_(AppKit.NSMenuItem.separatorItem())
+
+        autostart_item = AppKit.NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(
+            "开机自启", "toggleAutostart:", ""
+        )
+        autostart_item.setTarget_(delegate)
+        menu.addItem_(autostart_item)
+        state["autostart_item"] = autostart_item
 
         quit_item = AppKit.NSMenuItem.alloc().initWithTitle_action_keyEquivalent_("退出", "quitApp:", "q")
         quit_item.setTarget_(delegate)

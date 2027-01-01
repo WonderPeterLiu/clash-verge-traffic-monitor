@@ -385,6 +385,15 @@ ok               = vpn_on and online
 
 **结果码**：`already_on`、`enabled`、`already_off`、`stopped`、`healthy`、`switched`，以及失败码 `system_proxy_disabled`、`app_not_found`、`launch_failed`、`ensure_timeout`、`proxy_disable_failed`、`stop_timeout`、`api_unavailable`、`vpn_off`、`group_not_found`、`not_proxy_node`、`cooldown`、`rate_limited`、`no_candidates`、`all_timeout`、`switch_failed`、`switch_unverified`、`cancelled`、`busy`、`confirm_required`、`disabled`、`bad_action`。
 
+**自动守护策略（`guard.policy`，默认全开）**：构造时合并 `GUARD_POLICY_DEFAULTS` 与配置的 `policy` 子块（未知键忽略、非法值回退默认），策略随 `sample()` 快照与 `status()` 以 `policy` 字段暴露。每轮后台循环采样后执行 `policy_tick()`：
+1. 守护关闭、停机请求中、两策略均关或动作执行中 → 直接返回（后两者清空防抖计时）；
+2. `_policy_wants(snapshot)` 判定需求：`level=off` 且 `auto_ensure` 且非（`respect_manual_stop` 且 `_suppressed`）→ `ensure`；`level=offline` 且 `auto_fix` 且 `fix_trigger≠never` → `fix`；`level=ok` 且 `fix_trigger=slow` 且 `latency_ms ≥ latency_threshold_ms` → `fix`；其余无需求 → 清空 `_bad_since`；
+3. 防抖：`_bad_since`（单调时钟）首次记为当前，`stable_for < bad_stable_seconds` 时本轮跳过（`0` 立即触发）；
+4. 动作前检查自动动作共用限流：`_auto_history`（挂钟，ensure 与 fix 共用）冷却 `fix_cooldown_seconds`、每小时 `max_fixes_per_hour` 次，超限跳过（不影响手动切换配额）；ensure 失败后同样受此约束，不会每个采样周期无限重试；
+5. 通过 `start_action(kind, source="auto")` 执行（复用动作互斥与 `guard_events` 审计，成败均接入提醒中心；`busy` 静默跳过），动作开始后记录 `_auto_history`。
+
+**策略热更新 `update_policy(patch)`**：仅接受已知键，布尔 / 枚举直接校验，数值字段截断到合法区间（越界值不回退默认而是夹取），返回当前策略；Web 层 `POST /api/guard/policy` 先做完整校验（未知字段 / 非法值 → 400 `bad_params`，守护未运行 → 503）再调用，成功后把策略写回 `config.json` 的 `guard.policy` 块（原子写，失败仅记日志）。
+
 ### 3.13 `system_control.py` — macOS 系统探测与受限操作层
 
 - 仅使用标准库；`MacSystemController(app_path="", gui_procs=("clash-verge","mihomo-party","ClashX Meta"), core_procs=("verge-mihomo","mihomo","clash"), runner=None, networksetup=None, candidate_apps=None, search_bases=None)`。外部命令全部经可注入的 `runner(command, timeout) -> CompletedProcess` 执行（默认 `_default_runner` 将 `FileNotFoundError` / `TimeoutExpired` / `OSError` 归一为退出码 127 / 124 / 126），便于单测完全模拟系统。
@@ -397,6 +406,16 @@ ok               = vpn_on and online
 - 系统代理读取：`list_network_services()` 解析 `networksetup -listallnetworkservices`（跳过表头、`*` 开头与含 `denotes` 行）；`proxy_info(service, kind) -> (enabled, server, port)` 解析 `-getwebproxy` / `-getsocksfirewallproxy`，正则使用 `[ \t]*`（不能用 `\s*`，否则空 `Server:` 行会跨行匹配到下一行）；`system_proxy_services(port)` 返回所有 web 或 socks 已启用且 `Server ∈ LOOPBACK_SERVERS`、`Port == port` 的服务（去重，保持系统顺序）。
 - `disable_system_proxy(port, authorize=True, auth_timeout=120.0) -> (ok, message)`：无匹配项 → `(True, "系统代理未指向 Clash 端口（无需改动）")`；逐个 `networksetup -setwebproxystate|-setsocksfirewallproxystate <service> off`（只关开关，保留 Server/Port 字符串）；复查若仍有匹配项且 `authorize=True`，用 `osascript -e 'do shell script "<quoted commands>" with administrator privileges'` 弹一次授权执行；`stderr` 含 `cancel` 或 `-128` → `(False, "已取消管理员授权，系统代理未更改（Clash Verge 保持运行）。")`；其他失败带错误摘要；授权后复查仍有残留 → False。`authorize=False` 时不弹授权，直接返回需要管理员权限的失败说明。
 - `is_supported()`：`sys.platform == "darwin"`。不修改任何 Clash 配置文件。
+
+### 3.13b `autostart.py` — 开机自启 LaunchAgent 管理
+
+- 仅管理本应用自己的用户级 LaunchAgent：`~/Library/LaunchAgents/com.wonderpeterliu.clash-traffic-monitor.plist`，不触碰其他 Agent / Daemon，不改系统级配置。
+- `default_program_arguments()`：打包运行（`sys.frozen`）指向当前二进制 + `app` 参数；源码运行为 `python -m clash_traffic_monitor app`。
+- `build_plist(args)`：`Label`、`ProgramArguments`、`RunAtLoad: true`、`KeepAlive: {SuccessfulExit: false}`（干净退出不重启、异常退出自动重启）、`ProcessType: Background`、`LimitLoadToSessionType: Aqua`。
+- `install(args=None, home=None, runner=None)`：写 plist（父目录自动创建，`OSError → write_failed`）→ `launchctl bootout gui/<uid>/<label>`（覆盖旧实例）→ `launchctl bootstrap gui/<uid> <plist>`（失败仅警告，重新登录后生效）→ 返回 `{installed, loaded, plist_path}`；`args` 全空 → `bad_program`。
+- `uninstall(home=None, runner=None)`：不存在直接幂等返回；否则 bootout 后删除文件（`OSError → delete_failed`）。
+- `status(home=None, runner=None)` → `{installed, loaded, plist_path, label, program, valid}`；`valid` 要求 plist 可解析、`Label` 匹配且含启动命令；`loaded` 用 `launchctl print gui/<uid>/<label>` 判定。外部命令经可注入 `runner` 执行，单测完全模拟。
+- 接入：CLI `launchd install / uninstall / status`；`doctor` `[6b]` 自检段；菜单栏「开机自启」勾选项（`autostart_provider` / `autostart_toggle` 回调，切换后弹确认提示并刷新菜单勾选态）。
 
 ### 3.14 `profiles.py` — 订阅管理服务
 
@@ -691,7 +710,7 @@ cmd_app
 | 应用可执行路径 / 用户名 | 规范化后丢弃；测试断言 `repr(item)` 不含路径与用户名 |
 | 订阅 URL / 节点凭据 / 控制 secret | 流量统计链路不读取订阅 URL；节点 server/password 不读取；secret 只驻留内存，接口仅返回「已读取（不显示）」之类的状态。订阅管理仅在 `add` 请求体与 `profiles.yaml` 条目中接触订阅 URL（含访问令牌），接口响应只返回 `url_host`（`host[:port]`），看板页面只展示 `url_host`；日志只记录操作类型、订阅名称 / uid、结果码与中文消息，不记录 URL、User-Agent 原文或订阅内容；用户提交的新订阅地址不回显到输入框或页面提示 |
 | 数据库文件 | 仅本机用户目录，权限由操作系统与用户主目录保护；不含加密（依赖磁盘加密如 FileVault 作为补充） |
-| Web 接口 | 默认仅 127.0.0.1；统计接口只读 GET；写接口两个：`POST /api/proxy/action` 与 `POST /api/subscriptions/action`（见 3.8 / 3.14：页面注入随机会话 token + `hmac.compare_digest` 校验、`Origin` 白名单、`Sec-Fetch-Site`、`Content-Type: application/json`、body ≤ 4096 字节、动作白名单，失败返回 400/403/409/413/415/503）；严格 CSP；`no-store`；未知接口 404；错误信息不暴露堆栈或系统路径；若用户显式改为非回环地址会输出警告日志 |
+| Web 接口 | 默认仅 127.0.0.1；统计接口只读 GET；写接口三个：`POST /api/proxy/action`、`POST /api/subscriptions/action` 与 `POST /api/guard/policy`（见 3.8 / 3.14：页面注入随机会话 token + `hmac.compare_digest` 校验、`Origin` 白名单、`Sec-Fetch-Site`、`Content-Type: application/json`、body ≤ 4096 字节、动作白名单，失败返回 400/403/409/413/415/503）；严格 CSP；`no-store`；未知接口 404；错误信息不暴露堆栈或系统路径；若用户显式改为非回环地址会输出警告日志 |
 | 代理守护的读取面 | 只读 Clash `/configs`（mixed-port）、`/proxies`（当前节点与策略组）、`/proxies/<name>/delay`（测速）；不读取订阅 URL、节点 server/password 或规则集内容；不修改任何 Clash 配置文件（`enable_system_proxy=false` 只在状态中提示“由 Clash 设置决定”） |
 | 代理守护的系统操作面 | 仅四类受控操作：`open -a` / `osascript` 唤起 Clash Verge、`pkill` 退出 GUI（仅 GUI，不触 root 内核服务）、`networksetup` 读写系统代理开关与 `osascript … with administrator privileges` 回退（仅在 `networksetup` 报需要授权时弹出系统授权，不改 Server/Port 配置）、`curl`/Python 发起经代理的在线探测请求（默认 `http://www.gstatic.com/generate_204`，可用 `guard.test_url` 覆盖）；动作仅 `check / ensure / fix / stop`，全部需用户显式触发，v1 无自动动作 |
 | 订阅管理的写入面 | 仅 `profiles.yaml` 与 `profiles/*.yaml`（Clash Verge 自身的订阅配置），不改 `config.yaml` / `verge.yaml` / 系统代理 / 节点选择；每次写盘前将原文件备份到 `<数据目录>/profile-backups/`（最多 20 份，按前缀裁剪）；仅 `add / update / activate / delete / restore` 五个动作，前四个需用户在看板显式触发并携带写接口校验，自动更新仅按 `subscriptions.auto_update_enabled` 对到期且 `allow_auto_update` 的远程订阅执行 `update` 且要求 Clash Verge 未运行；`add` / `update` 的下载仅允许 `http/https`，大小上限 8 MB、15 秒超时，解析只取 YAML 结构与节点 / 策略组数量；`delete` 拒绝删除当前订阅并要求 `confirm=true`；`restore` 只接受 `profile-backups/` 中符合命名格式的备份并校验内容，同样要求 `confirm=true` |
@@ -744,8 +763,8 @@ cmd_app
 
 ## 9. 测试策略
 
-- **单元测试**（`tests/`，标准库 `unittest`，348 个用例）：以真实文件系统临时目录构造 Clash 配置 / 订阅，以替身客户端（`FakeClient`）驱动采集器，不依赖真实 Clash；固定时区构造统计样本断言逐字节对账与排序、分页、CSV、DST 切换日；`ThreadingHTTPServer` 绑定随机端口验证接口、错误码、响应头与并发读取；`test_instance.py` 验证单实例锁互斥、释放与 `SIGUSR1` 唤起；`test_menubar.py` 验证速率格式化、状态文案、`format_guard_menu` 与 `app` 参数解析（PyObjC 相关逻辑真机验证）。
-  - 代理守护相关：`test_guard.py`（48 例）用 `FakeClient` / `FakeController` 与注入时钟、单调时钟、sleep 覆盖端口优先级、策略组与节点筛选、`sample` 分类与事件、`ensure` / `stop` / `fix` 全部分支（含冷却与每小时 3 次限流、切换历史跨实例持久化）、后台循环与 `start_action`、CLI 辅助函数；`test_system_control.py`（18 例）用 `FakeMacState` 模拟 `pgrep` / `pkill` / `open` / `networksetup` / `osascript`，覆盖代理输出解析（含空 `Server:` 行）、免授权关闭与管理员授权回退、进程检测与退出、端口监听与在线探测；`test_proxy_web.py`（17 例）验证页面 token 注入、`/api/proxy/status` 实时与回退、四个动作的成功/确认/冲突/禁用、token/Origin/Sec-Fetch-Site/Content-Type/body 校验顺序与 403/409/413/415/503、非 POST 方法 405 与无 guard 回退；`test_proxy_cli.py`（13 例）覆盖 `proxy` 各子命令输出与退出码、`watch`、`doctor` 守护段与 `_create_guard` 降级；`test_config.py` 追加 `GuardConfigTests` / `GuardSettingsTests`。
+- **单元测试**（`tests/`，标准库 `unittest`，378 个用例）：以真实文件系统临时目录构造 Clash 配置 / 订阅，以替身客户端（`FakeClient`）驱动采集器，不依赖真实 Clash；固定时区构造统计样本断言逐字节对账与排序、分页、CSV、DST 切换日；`ThreadingHTTPServer` 绑定随机端口验证接口、错误码、响应头与并发读取；`test_instance.py` 验证单实例锁互斥、释放与 `SIGUSR1` 唤起；`test_menubar.py` 验证速率格式化、状态文案、`format_guard_menu` 与 `app` 参数解析（PyObjC 相关逻辑真机验证）。
+  - 代理守护相关：`test_guard.py`（48 例）用 `FakeClient` / `FakeController` 与注入时钟、单调时钟、sleep 覆盖端口优先级、策略组与节点筛选、`sample` 分类与事件、`ensure` / `stop` / `fix` 全部分支（含冷却与每小时 3 次限流、切换历史跨实例持久化）、后台循环与 `start_action`、CLI 辅助函数；`test_system_control.py`（18 例）用 `FakeMacState` 模拟 `pgrep` / `pkill` / `open` / `networksetup` / `osascript`，覆盖代理输出解析（含空 `Server:` 行）、免授权关闭与管理员授权回退、进程检测与退出、端口监听与在线探测；`test_proxy_web.py`（22 例）验证页面 token 注入、`/api/proxy/status` 实时与回退、四个动作的成功/确认/冲突/禁用、token/Origin/Sec-Fetch-Site/Content-Type/body 校验顺序与 403/409/413/415/503、非 POST 方法 405 与无 guard 回退；`test_proxy_cli.py`（13 例）覆盖 `proxy` 各子命令输出与退出码、`watch`、`doctor` 守护段与 `_create_guard` 降级；`test_config.py` 追加 `GuardConfigTests` / `GuardSettingsTests`（含 `guard.policy` 与 `autostart` 校验）；`test_guard_policy.py`（13 例）覆盖策略默认值与快照暴露、防抖后自动 ensure、恢复清零、`respect_manual_stop`、离线自动 fix 与冷却 / 每小时上限、ensure 冷却与每小时上限（与 fix 共用历史）、`fix_trigger` 各档、ok 高延迟 slow 触发、双关不动、`update_policy` 截断与未知键忽略、busy 跳过；`test_autostart.py`（8 例）覆盖 plist 构造、安装 / 卸载幂等、写失败、空启动命令拒绝、状态与 invalid 内容；`test_proxy_web.py` 追加 `GuardPolicyWebTests`（往返与写回配置、`/api/proxy/status` 暴露 policy、校验错误码、无 token 403、GET 404/405）。
   - 订阅管理与扩展：`test_profiles.py`（35 例）在临时 Clash 配置目录中用 `FakeController` 与 `FakeFetcher` 覆盖校验函数、状态快照（不泄露 URL / token、坏 YAML、越界路径）、`add` / `update` / `activate` / `delete` 全部分支、备份裁剪与忙碌互斥；`test_profiles_ext.py`（30 例）覆盖 `usage_forecast`（空 / 短跨度 / 重置回落 / 零消耗 / 周边界 / 降采样 / 非法项 / 重复时间戳）、快照首次 / 变化 / 间隔写入、余量与到期标记、备份列表与裁剪、`restore` 确认 / 往返 / 订阅文件恢复 / 订阅缺失 / 内容损坏（`bad_backup`）、自动更新到期判断 / GUI 运行跳过 / 禁用 / 手动订阅跳过 / 忙碌 / 失败重试一次后通知并退避 / 成功后恢复 / 巡检刷新快照与提醒 / 调度线程起停；`test_profiles_web.py`（14 例）验证页面含三视图与新增标记、`GET /api/subscriptions` 载荷、`restore` 确认与 202、未知动作文案含 `restore`、`GET /api/notifications` 结构与去重键不下发、原有用例全部保留。
   - 提醒与集成：`test_notifications.py`（21 例）覆盖快照 / 提醒存储接口、`format_bytes`、余量 / 到期规则与冷却、`dedupe_key` 跨重启冷却、代理状态切换（含 `suppressed` 与冷却）、代理动作与订阅动作结果（失败 / 自动成功 / 恢复成功 / 手动成功静默 / 跳过码）、菜单栏摘要缓存窗口、`format_status` 警告标记、AppleScript 字符串转义与通知失败降级、`alerts` / `subscriptions` 配置校验；`test_alert_integration.py`（4 例）覆盖 `ProxyGuard.sample` 状态转移写提醒与弹通知、动作失败提醒、手动成功静默与 `source="auto"` 成功提醒、`_create_alerts` 组装。
 - **真实环境联调**：`doctor` 在 Clash Verge Rev 服务模式（Unix 套接字 + secret）下验证接口可用与守护段输出；`run` 连续采集验证应用名、订阅 / 节点映射与活跃 / 结束状态流转，并对真实控制接口验证 `proxy status` / `nodes` / `delay` 只读命令、无 token 写请求 403、带 token `check` 202、`ensure` 在已开启时不重启进程、`stop` 免管理员授权成功并回到 `off`、从看板确认 `stop → ensure` 往返。看板用无头 Chromium 做端到端断言并截图复核桌面与 390px 移动端布局：代理面板 21 项与真实往返 14 项；订阅管理 / 监控面板交付在真实 Clash Verge 配置（5 个订阅）与真实数据库副本上以只读方式验证。本轮（预测 / 提醒 / 自动更新 / 备份恢复）在临时数据目录 + 真实数据库副本 + 合成订阅配置与种子快照上验证：监控面板 7 张卡片（含提醒卡）、订阅卡片余量 / 到期徽章与 2 条 SVG 消耗曲线、日均消耗与预计可用天数、备份列表 2 条、恢复按钮进入「确认恢复」待确认态（0 次 POST）、三视图 1360px 与 390px 无横向溢出、无 JS / 控制台错误；写操作（`restore` / 自动更新 / 真实订阅更新）未对真实订阅执行。
@@ -760,7 +779,7 @@ cmd_app
 - **自定义应用别名**：在 `normalize._APP_ALIASES` 追加映射，或在 `normalize_app` 中接入用户提供的规则文件（注意仍只输出可读名称）。
 - **新的导出格式**：在 `analytics.py` 增加序列化方法并在 `cli.py` / `web.py` 暴露路由，复用同一 `Filters`。
 - **鉴权 / 远程访问**：当前看板仅回环、唯一的写接口需页面注入的随机会话 token + 同源校验，不适用于跨站或远程调用；若需远程访问，应在反向代理层加 TLS 与独立认证，不建议直接把 `web_host` 改为 `0.0.0.0`。
-- **代理守护自动化（规划中）**：v1 仅“监测 + 手动动作”；后续可在 `guard.py` 的 `_loop` 中加入自动模式（`offline` 持续 N 次 → 自动 `fix` / `ensure`），以及“空闲时自动关闭代理”（基于连接空闲时长），并沿用现有冷却、限流与 `guard_events` 审计；默认仍应关闭，开启前需在 `config.json` 显式配置并做二次确认。
+- **代理守护自动化（已实现基础档）**：`guard.policy` 提供「异常稳定后自动 `ensure` / 自动 `fix`」（默认全开，防抖 + 独立冷却 + 每小时上限 + 尊重手动关闭标记）；后续可扩展「空闲时自动关闭代理」（基于连接空闲时长）与按时段生效的策略窗口，沿用现有 `policy_tick` 骨架、冷却限流与 `guard_events` 审计。
 - **代理守护扩展**：`ProxyGuard` 已把 `controller` / `client_factory` / 时钟 / sleep 作为可替换属性，便于加入其他平台控制器（Linux `gsettings` / `nmcli`、Windows 注册表 `ProxyEnable`）或新的动作（如重载配置、切换策略组）；`format_guard_menu` 为纯函数，新增菜单项只需扩展 `GUARD_ACTION_TEXT` 与 `build_menus` 的 `guard_specs`。
 - **通知渠道扩展**：`AlertCenter(notifier=…)` 已把系统通知抽象为 `(title, message)` 回调，默认实现为 macOS `osascript`；可替换为 `UNUserNotificationCenter`（需用户授权与前台展示设置）、Webhook 或企业 IM，并保持去重键、冷却与 `notifications` 表结构不变。
 - **长期服务化**：`collect` / `serve` 已可独立运行，可分别交给 launchd（macOS）、systemd（Linux）或 Windows 服务包装器托管。

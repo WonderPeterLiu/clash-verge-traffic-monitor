@@ -35,6 +35,7 @@ CONFIG_FILE_KEYS = {
     "guard",
     "alerts",
     "subscriptions",
+    "autostart",
 }
 
 # 代理守护（手动/只读监测）默认设置；可通过 config.json 的 guard 块覆盖。
@@ -48,6 +49,22 @@ GUARD_DEFAULTS: dict[str, Any] = {
     "selector_group": "",
     "app_path": "",
     "mixed_port": 0,
+}
+
+# 代理守护自动策略默认设置；可通过 config.json 的 guard.policy 块覆盖。
+GUARD_POLICY_DEFAULTS: dict[str, Any] = {
+    "auto_ensure": True,
+    "auto_fix": True,
+    "fix_trigger": "slow",
+    "bad_stable_seconds": 90,
+    "fix_cooldown_seconds": 300,
+    "max_fixes_per_hour": 3,
+    "respect_manual_stop": True,
+}
+
+# 开机自启默认设置；可通过 config.json 的 autostart 块覆盖。
+AUTOSTART_DEFAULTS: dict[str, Any] = {
+    "enabled": False,
 }
 
 # 提醒与通知默认设置；可通过 config.json 的 alerts 块覆盖。
@@ -106,6 +123,7 @@ class MonitorSettings:
     guard: dict[str, Any] = field(default_factory=dict)
     alerts: dict[str, Any] = field(default_factory=dict)
     subscriptions: dict[str, Any] = field(default_factory=dict)
+    autostart: dict[str, Any] = field(default_factory=dict)
 
 
 # ---------------------------------------------------------------------------
@@ -256,6 +274,8 @@ def _validate_app_config(raw: Any, config_path: Path) -> dict[str, Any]:
             result[key] = _validate_alerts_config(value, config_path)
         elif key == "subscriptions":
             result[key] = _validate_subscriptions_config(value, config_path)
+        elif key == "autostart":
+            result[key] = _validate_autostart_config(value, config_path)
     return result
 
 
@@ -318,11 +338,41 @@ def _validate_subscriptions_config(raw: Any, config_path: Path) -> dict[str, Any
     return result
 
 
+def _validate_guard_policy_config(raw: Any, config_path: Path) -> dict[str, Any]:
+    """校验 config.json 的 guard.policy 配置块。"""
+    if not isinstance(raw, dict):
+        raise ConfigError(f"配置项 guard.policy 必须是 JSON 对象：{config_path}")
+    unknown = sorted(set(raw) - set(GUARD_POLICY_DEFAULTS))
+    if unknown:
+        raise ConfigError(f"配置项 guard.policy 包含未知字段 {', '.join(unknown)}：{config_path}")
+    result: dict[str, Any] = {}
+    for key, value in raw.items():
+        if value is None:
+            continue
+        if key in ("auto_ensure", "auto_fix", "respect_manual_stop"):
+            result[key] = _validate_bool("guard.policy", key, value, config_path)
+        elif key == "fix_trigger":
+            if value not in ("offline", "slow", "never"):
+                raise ConfigError(
+                    f"配置项 guard.policy.fix_trigger 必须是 offline / slow / never 之一：{config_path}"
+                )
+            result[key] = value
+        elif key == "bad_stable_seconds":
+            result[key] = _validate_number("guard.policy", key, value, 0, 3600, config_path)
+        elif key == "fix_cooldown_seconds":
+            result[key] = _validate_number("guard.policy", key, value, 30, 3600, config_path)
+        elif key == "max_fixes_per_hour":
+            result[key] = _validate_number(
+                "guard.policy", key, value, 1, 20, config_path, integer=True
+            )
+    return result
+
+
 def _validate_guard_config(raw: Any, config_path: Path) -> dict[str, Any]:
     """校验 config.json 的 guard 配置块（仅接受已知字段与合法范围）。"""
     if not isinstance(raw, dict):
         raise ConfigError(f"配置项 guard 必须是 JSON 对象：{config_path}")
-    unknown = sorted(set(raw) - set(GUARD_DEFAULTS))
+    unknown = sorted(set(raw) - set(GUARD_DEFAULTS) - {"policy"})
     if unknown:
         raise ConfigError(f"配置项 guard 包含未知字段 {', '.join(unknown)}：{config_path}")
     result: dict[str, Any] = {}
@@ -360,6 +410,24 @@ def _validate_guard_config(raw: Any, config_path: Path) -> dict[str, Any]:
             if not isinstance(value, str):
                 raise ConfigError(f"配置项 guard.{key} 必须是字符串：{config_path}")
             result[key] = value.strip()
+        elif key == "policy":
+            result[key] = _validate_guard_policy_config(value, config_path)
+    return result
+
+
+def _validate_autostart_config(raw: Any, config_path: Path) -> dict[str, Any]:
+    """校验 config.json 的 autostart 配置块。"""
+    if not isinstance(raw, dict):
+        raise ConfigError(f"配置项 autostart 必须是 JSON 对象：{config_path}")
+    unknown = sorted(set(raw) - set(AUTOSTART_DEFAULTS))
+    if unknown:
+        raise ConfigError(f"配置项 autostart 包含未知字段 {', '.join(unknown)}：{config_path}")
+    result: dict[str, Any] = {}
+    for key, value in raw.items():
+        if value is None:
+            continue
+        if key == "enabled":
+            result[key] = _validate_bool("autostart", key, value, config_path)
     return result
 
 
@@ -442,11 +510,17 @@ def resolve_settings(args: Any | None = None) -> MonitorSettings:
         raise ConfigError("process_matching 必须是布尔值")
 
     guard = dict(GUARD_DEFAULTS)
-    guard.update(file_cfg.get("guard") or {})
+    file_guard = dict(file_cfg.get("guard") or {})
+    guard_policy = dict(GUARD_POLICY_DEFAULTS)
+    guard_policy.update(file_guard.get("policy") or {})
+    guard.update(file_guard)
+    guard["policy"] = guard_policy
     alerts = dict(ALERTS_DEFAULTS)
     alerts.update(file_cfg.get("alerts") or {})
     subscriptions = dict(SUBSCRIPTIONS_DEFAULTS)
     subscriptions.update(file_cfg.get("subscriptions") or {})
+    autostart = dict(AUTOSTART_DEFAULTS)
+    autostart.update(file_cfg.get("autostart") or {})
 
     return MonitorSettings(
         data_dir=data_dir,
@@ -463,6 +537,7 @@ def resolve_settings(args: Any | None = None) -> MonitorSettings:
         guard=guard,
         alerts=alerts,
         subscriptions=subscriptions,
+        autostart=autostart,
     )
 
 

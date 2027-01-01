@@ -107,6 +107,11 @@ body.is-loading .progress{opacity:1}
 .proxy-level.unknown{color:var(--muted)}
 .proxy-hint{margin-top:4px;font-size:12.5px;color:var(--muted);line-height:1.6;overflow-wrap:anywhere}
 .proxy-facts{display:flex;flex-wrap:wrap;gap:6px 8px;margin-top:9px}
+.proxy-policy{display:flex;flex-wrap:wrap;align-items:center;gap:8px 14px;margin-top:9px;padding:8px 10px;border:1px solid var(--line);border-radius:10px;background:var(--panel-2, rgba(127,127,127,.06));font-size:12.5px}
+.proxy-policy .policy-label{font-weight:600;opacity:.85}
+.proxy-policy .policy-switch{display:inline-flex;align-items:center;gap:5px;cursor:pointer}
+.proxy-policy .policy-switch input{accent-color:var(--accent,#4c8dff);width:15px;height:15px;cursor:pointer}
+.proxy-policy .policy-meta{opacity:.7;font-size:12px}
 .fact{display:inline-flex;align-items:center;gap:6px;padding:4px 9px;border-radius:9px;background:var(--panel-2);border:1px solid var(--line);font-size:12.5px;line-height:1.5;min-width:0;max-width:100%}
 .fact .dot{width:7px;height:7px;border-radius:50%;background:var(--faint);flex:none}
 .fact.ok .dot{background:var(--ok)}
@@ -118,6 +123,7 @@ body.is-loading .progress{opacity:1}
 .proxy-msg[hidden]{display:none}
 .proxy-msg.err{color:var(--err);background:var(--err-soft);border-color:color-mix(in srgb,var(--err) 30%,transparent)}
 .proxy-msg.info{color:var(--accent);background:var(--accent-soft);border-color:color-mix(in srgb,var(--accent) 25%,transparent)}
+.proxy-msg.ok{color:var(--ok);background:var(--ok-soft);border-color:color-mix(in srgb,var(--ok) 30%,transparent)}
 .proxy-events{margin-top:8px;display:flex;flex-direction:column;gap:4px}
 .proxy-events[hidden]{display:none}
 .proxy-event{display:flex;flex-wrap:wrap;align-items:baseline;gap:2px 8px;font-size:12px;color:var(--muted);line-height:1.55}
@@ -473,6 +479,12 @@ input::placeholder{color:var(--faint)}
       </div>
     </div>
     <div class="proxy-facts" id="proxyFacts" aria-label="代理状态明细"></div>
+    <div class="proxy-policy" id="proxyPolicy" hidden>
+      <span class="policy-label">自动守护策略</span>
+      <label class="policy-switch"><input type="checkbox" id="policyAutoEnsure"><span>自动开启代理</span></label>
+      <label class="policy-switch"><input type="checkbox" id="policyAutoFix"><span>自动修复节点</span></label>
+      <span class="policy-meta" id="policyMeta"></span>
+    </div>
     <div class="proxy-msg" id="proxyMsg" role="status" aria-live="polite" hidden></div>
     <div class="proxy-events" id="proxyEvents" aria-label="最近代理操作记录" hidden></div>
   </section>
@@ -1089,6 +1101,25 @@ input::placeholder{color:var(--faint)}
       $('#proxyFacts').innerHTML = '';
     }
 
+    var policyRow = $('#proxyPolicy');
+    var policy = (d.policy && typeof d.policy === 'object') ? d.policy : null;
+    if (running && policy) {
+      policyRow.hidden = false;
+      var ensureBox = $('#policyAutoEnsure');
+      var fixBox = $('#policyAutoFix');
+      if (document.activeElement !== ensureBox) ensureBox.checked = !!policy.auto_ensure;
+      if (document.activeElement !== fixBox) fixBox.checked = !!policy.auto_fix;
+      var triggerText = { offline: '节点不可用', slow: '不可用或延迟超标', never: '不自动切换' }[policy.fix_trigger] || policy.fix_trigger;
+      $('#policyMeta').textContent =
+        '触发：' + triggerText +
+        ' · 稳定 ' + policy.bad_stable_seconds + ' 秒' +
+        ' · 冷却 ' + policy.fix_cooldown_seconds + ' 秒' +
+        ' · 每小时至多 ' + policy.max_fixes_per_hour + ' 次' +
+        (policy.respect_manual_stop ? ' · 手动关闭后不自动重开' : '');
+    } else {
+      policyRow.hidden = true;
+    }
+
     var checkBtn = $('#proxyCheckBtn');
     var ensureBtn = $('#proxyEnsureBtn');
     var fixBtn = $('#proxyFixBtn');
@@ -1157,6 +1188,41 @@ input::placeholder{color:var(--faint)}
     }).catch(function (err) {
       proxyLocalMsg = { tone: 'err', text: (err && err.message) ? err.message : '读取代理状态失败' };
       renderProxy(proxyData || { running: false, level: 'unknown' });
+    });
+  }
+
+  function sendGuardPolicy(patch) {
+    var meta = document.querySelector('meta[name="cvtm-token"]');
+    var token = meta ? (meta.getAttribute('content') || '') : '';
+    if (!token || token.indexOf('__CVTM') === 0) {
+      proxyLocalMsg = { tone: 'err', text: '页面缺少安全令牌，请刷新看板后重试。' };
+      renderProxy(proxyData);
+      return;
+    }
+    proxyLocalMsg = { tone: 'info', text: '正在更新自动守护策略…' };
+    renderProxy(proxyData);
+    fetch('/api/guard/policy', {
+      method: 'POST',
+      cache: 'no-store',
+      headers: { 'Content-Type': 'application/json', 'Accept': 'application/json', 'X-CVTM-Token': token },
+      body: JSON.stringify(patch)
+    }).then(function (res) {
+      return res.text().then(function (text) {
+        var data = null;
+        try { data = text ? JSON.parse(text) : null; } catch (e) { data = null; }
+        if (!res.ok) {
+          var err = new Error((data && data.error) ? data.error : ('请求失败（HTTP ' + res.status + '）'));
+          throw err;
+        }
+        return data;
+      });
+    }).then(function (data) {
+      proxyLocalMsg = { tone: 'ok', text: '自动守护策略已更新并写回配置。' };
+      if (proxyData && data && data.policy) proxyData.policy = data.policy;
+      renderProxy(proxyData);
+    }).catch(function (err) {
+      proxyLocalMsg = { tone: 'err', text: (err && err.message) ? err.message : '策略更新失败' };
+      renderProxy(proxyData);
     });
   }
 
@@ -2465,6 +2531,18 @@ input::placeholder{color:var(--faint)}
           renderProxy(proxyData || { running: false, level: 'unknown' });
         }
       }
+    });
+
+    // 自动守护策略开关
+    $('#policyAutoEnsure').addEventListener('change', function (e) {
+      var checked = e.target.checked;
+      if (proxyData && proxyData.policy && !!proxyData.policy.auto_ensure === checked) return;
+      sendGuardPolicy({ auto_ensure: checked });
+    });
+    $('#policyAutoFix').addEventListener('change', function (e) {
+      var checked = e.target.checked;
+      if (proxyData && proxyData.policy && !!proxyData.policy.auto_fix === checked) return;
+      sendGuardPolicy({ auto_fix: checked });
     });
 
     // 时间范围

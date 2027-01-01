@@ -357,6 +357,81 @@ class GuardConfigTests(unittest.TestCase):
             with self.assertRaises(ConfigError, msg=str(guard_value)):
                 load_app_config(self.path)
 
+    def test_policy_block_validation_errors(self) -> None:
+        for policy in (
+            "not-an-object",
+            [],
+            {"unknown": 1},
+            {"auto_ensure": "yes"},
+            {"auto_fix": 1},
+            {"respect_manual_stop": 0},
+            {"fix_trigger": "fast"},
+            {"fix_trigger": 1},
+            {"bad_stable_seconds": -1},
+            {"bad_stable_seconds": 3601},
+            {"bad_stable_seconds": "90"},
+            {"fix_cooldown_seconds": 29},
+            {"fix_cooldown_seconds": 3601},
+            {"fix_cooldown_seconds": True},
+            {"max_fixes_per_hour": 0},
+            {"max_fixes_per_hour": 21},
+            {"max_fixes_per_hour": 2.5},
+        ):
+            self.path.write_text(
+                json.dumps({"clash_dir": str(self.clash), "guard": {"policy": policy}}),
+                encoding="utf-8",
+            )
+            with self.assertRaises(ConfigError, msg=str(policy)):
+                load_app_config(self.path)
+
+    def test_valid_policy_block_is_normalized(self) -> None:
+        self.path.write_text(
+            json.dumps(
+                {
+                    "clash_dir": str(self.clash),
+                    "guard": {
+                        "policy": {
+                            "auto_ensure": False,
+                            "auto_fix": False,
+                            "fix_trigger": "never",
+                            "bad_stable_seconds": 0,
+                            "fix_cooldown_seconds": 30,
+                            "max_fixes_per_hour": 20,
+                            "respect_manual_stop": False,
+                        }
+                    },
+                    "autostart": {"enabled": False},
+                }
+            ),
+            encoding="utf-8",
+        )
+        cfg = load_app_config(self.path)
+        self.assertEqual(
+            cfg["guard"]["policy"],
+            {
+                "auto_ensure": False,
+                "auto_fix": False,
+                "fix_trigger": "never",
+                "bad_stable_seconds": 0,
+                "fix_cooldown_seconds": 30,
+                "max_fixes_per_hour": 20,
+                "respect_manual_stop": False,
+            },
+        )
+        self.assertIsInstance(cfg["guard"]["policy"]["bad_stable_seconds"], float)
+        self.assertIsInstance(cfg["guard"]["policy"]["max_fixes_per_hour"], int)
+        self.assertEqual(cfg["autostart"], {"enabled": False})
+
+    def test_autostart_block_validation_errors(self) -> None:
+        for autostart in ("yes", [], {"unknown": 1}, {"enabled": "on"}):
+            self.path.write_text(
+                json.dumps({"clash_dir": str(self.clash), "autostart": autostart}),
+                encoding="utf-8",
+            )
+            with self.assertRaises(ConfigError, msg=str(autostart)):
+                load_app_config(self.path)
+
+
 
 class GuardSettingsTests(unittest.TestCase):
     def setUp(self) -> None:
@@ -378,7 +453,9 @@ class GuardSettingsTests(unittest.TestCase):
 
     def test_guard_defaults(self) -> None:
         settings = resolve_settings(SimpleNamespace(clash_dir=str(self.clash), db=None))
-        self.assertEqual(settings.guard, config.GUARD_DEFAULTS)
+        expected_guard = dict(config.GUARD_DEFAULTS)
+        expected_guard["policy"] = dict(config.GUARD_POLICY_DEFAULTS)
+        self.assertEqual(settings.guard, expected_guard)
         self.assertEqual(
             settings.guard,
             {
@@ -391,11 +468,22 @@ class GuardSettingsTests(unittest.TestCase):
                 "selector_group": "",
                 "app_path": "",
                 "mixed_port": 0,
+                "policy": {
+                    "auto_ensure": True,
+                    "auto_fix": True,
+                    "fix_trigger": "slow",
+                    "bad_stable_seconds": 90,
+                    "fix_cooldown_seconds": 300,
+                    "max_fixes_per_hour": 3,
+                    "respect_manual_stop": True,
+                },
             },
         )
         # 默认值为独立副本，修改不会污染全局默认
         settings.guard["interval"] = 99
         self.assertEqual(config.GUARD_DEFAULTS["interval"], 30.0)
+        settings.guard["policy"]["auto_fix"] = False
+        self.assertTrue(config.GUARD_POLICY_DEFAULTS["auto_fix"])
 
     def test_guard_file_block_merged_over_defaults(self) -> None:
         data_dir = self.dir / "data"
@@ -444,6 +532,29 @@ class GuardSettingsTests(unittest.TestCase):
         self.assertEqual(guard["latency_threshold_ms"], 3000)
         self.assertEqual(guard["mixed_port"], 0)
 
+    def test_partial_policy_keeps_defaults_and_autostart(self) -> None:
+        data_dir = self.dir / "data"
+        data_dir.mkdir()
+        (data_dir / "config.json").write_text(
+            json.dumps(
+                {
+                    "clash_dir": str(self.clash),
+                    "guard": {"policy": {"bad_stable_seconds": 120, "fix_trigger": "offline"}},
+                    "autostart": {"enabled": True},
+                }
+            ),
+            encoding="utf-8",
+        )
+        settings = resolve_settings(SimpleNamespace())
+        policy = settings.guard["policy"]
+        self.assertEqual(policy["bad_stable_seconds"], 120)
+        self.assertEqual(policy["fix_trigger"], "offline")
+        self.assertTrue(policy["auto_ensure"])
+        self.assertTrue(policy["auto_fix"])
+        self.assertEqual(policy["fix_cooldown_seconds"], 300)
+        self.assertEqual(policy["max_fixes_per_hour"], 3)
+        self.assertTrue(policy["respect_manual_stop"])
+        self.assertEqual(settings.autostart, {"enabled": True})
 
 if __name__ == "__main__":
     unittest.main()

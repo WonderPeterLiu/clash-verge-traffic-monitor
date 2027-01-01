@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Any, Sequence
 
 from .analytics import Analytics, AnalyticsError, resolve_filters
+from . import autostart as autostart_mod
 from .clash_api import ClashAPIError, ClashClient
 from .collector import Collector
 from .config import (
@@ -151,6 +152,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_export.add_argument("--sort", default="time", help="排序字段：time / upload / download / total（默认 time）")
     p_export.add_argument("--order", default="desc", help="排序方向：asc / desc（默认 desc）")
     p_export.add_argument("-o", "--output", metavar="FILE", default="-", help="输出 CSV 文件；默认输出到标准输出")
+
+    p_launchd = sub.add_parser("launchd", help="开机自启：安装 / 卸载 / 查看状态（macOS LaunchAgent）")
+    launchd_sub = p_launchd.add_subparsers(dest="launchd_action")
+    launchd_sub.add_parser("install", help="安装 LaunchAgent 并加载（登录时自启）")
+    launchd_sub.add_parser("uninstall", help="卸载并删除 LaunchAgent")
+    launchd_sub.add_parser("status", help="查看 LaunchAgent 安装与加载状态")
     return parser
 
 
@@ -506,6 +513,8 @@ def cmd_app(settings: MonitorSettings, *, hidden: bool = False, start_window: bo
                 guard_status_provider=guard_status_provider,
                 guard_action=guard_action,
                 alert_provider=alerts.menubar_summary if alerts is not None else None,
+                autostart_provider=autostart_mod.status,
+                autostart_toggle=lambda: _toggle_autostart(),
                 show_on_start=not hidden and not start_window,
                 show_window_on_start=start_window,
             )
@@ -675,6 +684,34 @@ def _print_proxy_guard_section(settings: MonitorSettings) -> None:
         print(f"  说明            : {snap.get('error')}")
     print(f"  当前状态        : {snap.get('summary')}（{snap.get('level')}）")
     print(f"  提示            : {snap.get('hint')}")
+    policy = snap.get("policy") or {}
+    if policy:
+        trigger_text = {"offline": "仅节点不可用", "slow": "不可用或延迟超标", "never": "从不"}.get(
+            str(policy.get("fix_trigger")), str(policy.get("fix_trigger"))
+        )
+        print(
+            "  自动守护策略    : "
+            f"自动开启 {'✓' if policy.get('auto_ensure') else '✗'} · "
+            f"自动修复 {'✓' if policy.get('auto_fix') else '✗'}（触发：{trigger_text}；"
+            f"稳定 {policy.get('bad_stable_seconds')} 秒；冷却 {policy.get('fix_cooldown_seconds')} 秒；"
+            f"每小时至多 {policy.get('max_fixes_per_hour')} 次）"
+        )
+
+    print("\n[6b] 开机自启（LaunchAgent）")
+    try:
+        state = autostart_mod.status()
+    except Exception as exc:  # noqa: BLE001
+        print(f"  ✗ 读取 LaunchAgent 状态失败：{exc}")
+        state = None
+    if state is not None:
+        if not state["installed"]:
+            print("  状态            : 未安装（可用 launchd install 启用登录自启）")
+        else:
+            program = " ".join(state["program"]) if state["program"] else "（未知）"
+            print(f"  状态            : {'已加载' if state['loaded'] else '已安装未加载'} · {state['plist_path']}")
+            print(f"  启动命令        : {program}")
+            if not state["valid"]:
+                print("  ✗ plist 内容异常，建议执行 launchd install 覆盖重建")
 
 
 def _format_checked_at(at_ms: Any) -> str:
@@ -825,6 +862,57 @@ def _print_storage_stats(settings: MonitorSettings) -> None:
         print(f"  ✗ {exc}")
 
 
+def _toggle_autostart() -> dict[str, Any]:
+    """菜单栏「开机自启」勾选切换；返回 {ok, installed, message}。"""
+    try:
+        if autostart_mod.installed():
+            autostart_mod.uninstall()
+            return {"ok": True, "installed": False}
+        autostart_mod.install()
+        return {"ok": True, "installed": True}
+    except autostart_mod.AutostartError as exc:
+        return {"ok": False, "installed": autostart_mod.installed(), "message": str(exc)}
+    except Exception as exc:  # noqa: BLE001
+        logger.exception("切换开机自启失败")
+        return {"ok": False, "installed": autostart_mod.installed(), "message": str(exc)}
+
+
+def cmd_launchd(settings: MonitorSettings, args: argparse.Namespace) -> int:
+    action = getattr(args, "launchd_action", None) or "status"
+    if not sys.platform.startswith("darwin"):
+        print("错误：开机自启仅支持 macOS（LaunchAgent）。", file=sys.stderr)
+        return 1
+    if action == "install":
+        try:
+            result = autostart_mod.install()
+        except autostart_mod.AutostartError as exc:
+            print(f"错误：{exc}", file=sys.stderr)
+            return 1
+        print(f"已安装开机自启：{result['plist_path']}")
+        print(f"launchctl 加载：{'成功' if result['loaded'] else '失败（重新登录后生效，或手动执行 launchctl bootstrap）'}")
+        print("启动命令：" + " ".join(autostart_mod.default_program_arguments()))
+        return 0
+    if action == "uninstall":
+        try:
+            result = autostart_mod.uninstall()
+        except autostart_mod.AutostartError as exc:
+            print(f"错误：{exc}", file=sys.stderr)
+            return 1
+        print("已卸载开机自启。" if not result["installed"] else "已卸载。")
+        return 0
+    state = autostart_mod.status()
+    if not state["installed"]:
+        print("开机自启：未安装（launchd install 启用）")
+        return 0
+    print(f"开机自启：{'已加载' if state['loaded'] else '已安装未加载'}")
+    print(f"  plist : {state['plist_path']}")
+    print(f"  命令  : {' '.join(state['program']) or '（未知）'}")
+    if not state["valid"]:
+        print("  ✗ plist 内容异常，建议 launchd install 覆盖重建")
+        return 1
+    return 0
+
+
 def cmd_export(settings: MonitorSettings, args: argparse.Namespace) -> int:
     storage = Storage(settings.db_path)
     try:
@@ -886,6 +974,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             )
         if args.command == "proxy":
             return cmd_proxy(settings, args)
+        if args.command == "launchd":
+            return cmd_launchd(settings, args)
         if args.command == "doctor":
             return cmd_doctor(settings)
         if args.command == "export":
