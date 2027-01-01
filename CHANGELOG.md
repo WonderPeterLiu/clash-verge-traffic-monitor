@@ -4,6 +4,7 @@
 
 ### 新增
 
+- **GitHub Actions 自动打包发布**：新增 `.github/workflows/release.yml`（推送 `v*` 标签或手动触发），在 `macos-latest` + Python 3.13 上跑全量单测、校验标签与 `config.py.__version__` 一致、生成图标与 `.app`，并发布带 `.zip` / `.dmg` 与 `CHANGELOG.md` 版本说明的 GitHub Release；版本号统一取自 `__version__`，`build_app.sh` 新增 `hdiutil` 生成 `.dmg` 产物。
 - **自动守护策略**：`config.json` 新增 `guard.policy` 块（默认全开）——`auto_ensure`（代理未开启且非用户主动关闭时自动开启）、`auto_fix`（节点不可用 / 延迟超标时自动切换，`fix_trigger` 可选 `offline` / `slow` / `never`）、`bad_stable_seconds`（异常稳定 N 秒才触发，防抖）、`fix_cooldown_seconds` 与 `max_fixes_per_hour`（自动动作共用冷却与每小时上限，ensure 与 fix 同一套计数）、`respect_manual_stop`（手动关闭后不自动重开）；每轮守护循环自动巡检，动作以 `source=auto` 记录并接入提醒中心；新增 `POST /api/guard/policy`（热生效并写回 `config.json`），看板守护卡提供策略开关与摘要，`/api/proxy/status` 返回 `policy`。
 - **开机自启**：新增 `autostart.py` 管理 `~/Library/LaunchAgents/com.wonderpeterliu.clash-traffic-monitor.plist`（登录自启、异常退出自动重启）；CLI 新增 `launchd install / uninstall / status`；菜单栏新增「开机自启」勾选项；`doctor` 新增 `[6b]` 自启自检段；配置新增 `autostart` 块。
 - **订阅流量历史与预测**：新增 `subscription_snapshots` 表，每次读取或更新订阅时记录 `used / total / expire` 快照（数值变化立即写，否则至少间隔 `subscriptions.snapshot_interval` 秒）；`usage_forecast` 基于近 7 天快照计算日均消耗与「预计可用 N 天」，订阅卡片展示近 30 天 SVG 消耗曲线；`/api/subscriptions` 返回 `forecast / low_quota / expiring_soon`，余量不足与即将到期以徽章与进度条警示显示。

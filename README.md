@@ -100,7 +100,10 @@ clash-traffic-monitor run --open
 打包产物位于 `dist/`：
 
 - `dist/Clash 流量监控.app`：双击启动；
-- `dist/Clash 流量监控-1.0.0-macOS-arm64.zip`：便于备份或迁移，解压后得到同名 `.app`。
+- `dist/Clash 流量监控-1.0.0-macOS-arm64.zip`：便于备份或迁移，解压后得到同名 `.app`；
+- `dist/Clash 流量监控-1.0.0-macOS-arm64.dmg`：macOS 磁盘镜像，双击挂载后拖入「应用程序」。
+
+也可以直接从 GitHub Releases 下载对应版本的 `.zip` / `.dmg`（由 `.github/workflows/release.yml` 在打 tag 时自动打包发布）。
 
 把 `.app` 拖进「应用程序」即可。应用采用本机 ad-hoc 签名；如果经过网络传输带上了隔离属性，首次打开需在 Finder 中右键 →「打开」，或执行：
 
@@ -161,7 +164,9 @@ uv pip install --python .appenv/bin/python PyYAML pyobjc-framework-Cocoa pyobjc-
 ./packaging/build_app.sh
 ```
 
-脚本依次执行：PyInstaller 按 `packaging/menubar.spec` 生成 onedir `.app` → 清理 `dist/` 中未打包的 onedir 目录 → ad-hoc 重新签名并校验 → 用 `ditto` 生成 `dist/Clash 流量监控-1.0.0-macOS-<arch>.zip`。若提示缺少 `app.icns`，先按下文「应用图标」运行 `python3 packaging/build_icons.py`。
+脚本依次执行：PyInstaller 按 `packaging/menubar.spec` 生成 onedir `.app` → 清理 `dist/` 中未打包的 onedir 目录 → ad-hoc 重新签名并校验 → 用 `ditto` 生成 `dist/Clash 流量监控-1.0.0-macOS-<arch>.zip` → 用 `hdiutil` 生成同名 `.dmg`。版本号统一取自 `clash_traffic_monitor/config.py` 的 `__version__`（`build_app.sh` 与 `menubar.spec` 共同读取）。若提示缺少 `app.icns`，先按下文「应用图标」运行 `python3 packaging/build_icons.py`。
+
+自动发布：推送 `v<版本号>` 标签（需与 `config.py` 的 `__version__` 一致），或在 Actions 页手动触发 `Release` 工作流；CI 在 `macos-latest` + Python 3.13 上依次执行单测、版本一致性校验、`build_icons.py`、`build_app.sh`，并从 `CHANGELOG.md` 提取该版本说明（无对应小节时回退 `[Unreleased]`），用 `gh release create` 把 `.zip` 与 `.dmg` 附到同名 Release。
 
 打包要点：
 
@@ -788,11 +793,13 @@ clash-verge-traffic-monitor/
 ├── LICENSE                       # MIT 许可证
 ├── CHANGELOG.md                  # 更新日志
 ├── pyproject.toml
-├── .github/workflows/tests.yml   # CI：macOS 上运行全部单元测试
+├── .github/workflows/
+│   ├── tests.yml                 # CI：macOS 上运行全部单元测试
+│   └── release.yml               # 打 tag / 手动触发：自动打包 .app/.zip/.dmg 并发布 Release
 ├── docs/
 │   └── DESIGN.md                 # 详细设计：模块、数据表、接口契约、算法、打包与口径
 ├── packaging/
-│   ├── build_app.sh              # 一键打包：PyInstaller → 签名 → zip
+│   ├── build_app.sh              # 一键打包：PyInstaller → 签名 → zip / dmg
 │   ├── build_icons.py            # 生成 app.icns 与菜单栏模板图（Pillow + numpy）
 │   ├── menubar.spec              # PyInstaller 打包配置（onedir + BUNDLE）
 │   ├── macos_app_entry.py        # .app 入口（等价 app 子命令）

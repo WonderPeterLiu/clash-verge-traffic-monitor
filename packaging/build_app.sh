@@ -6,10 +6,11 @@ cd "$(dirname "$0")/.."
 
 PYTHON="${PYTHON:-.appenv/bin/python}"
 APP_NAME="Clash 流量监控"
-VERSION="1.0.0"
+VERSION="$("${PYTHON}" -c 'import re, pathlib; print(re.search(r"^__version__ = \"([^\"]+)\"", pathlib.Path("clash_traffic_monitor/config.py").read_text(), re.M).group(1))')"
 ARCH="$(uname -m)"
 APP="dist/${APP_NAME}.app"
 ZIP="dist/${APP_NAME}-${VERSION}-macOS-${ARCH}.zip"
+DMG="dist/${APP_NAME}-${VERSION}-macOS-${ARCH}.dmg"
 
 if [ ! -x "${PYTHON}" ]; then
   echo "找不到 Python 环境：${PYTHON}（先用 uv venv .appenv && uv pip install --python .appenv/bin/python PyYAML pyobjc-framework-Cocoa pyobjc-framework-WebKit pyinstaller）" >&2
@@ -24,7 +25,7 @@ fi
 "${PYTHON}" -m PyInstaller --noconfirm --clean packaging/menubar.spec
 
 # BUNDLE 组装完成后，PyInstaller 会在 dist/ 下留下未打包的 onedir 目录，清理掉
-rm -rf "dist/clash-traffic-monitor-app" "${ZIP}"
+rm -rf "dist/clash-traffic-monitor-app" "${ZIP}" "${DMG}"
 
 # ad-hoc 签名并校验
 codesign --force --deep --sign - "${APP}"
@@ -33,5 +34,9 @@ codesign --verify --deep --strict --verbose=2 "${APP}"
 # 用 ditto 打包 zip，保留符号链接、扩展属性与签名信息
 ditto -c -k --sequesterRsrc --keepParent "${APP}" "${ZIP}"
 
+# 生成 dmg 镜像，便于 macOS 用户直接挂载安装
+hdiutil create -quiet -volname "${APP_NAME}" -srcfolder "${APP}" -ov -format UDZO "${DMG}"
+
 echo "已生成应用：${APP}"
 echo "已生成压缩包：${ZIP}"
+echo "已生成镜像：${DMG}"

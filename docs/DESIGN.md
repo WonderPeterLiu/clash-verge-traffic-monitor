@@ -515,13 +515,19 @@ Clash 流量监控.app/
 - `Analysis`：入口 `packaging/macos_app_entry.py`；`datas` 打入上述静态资源；`hiddenimports` 通过 `collect_submodules()` 收集 `objc / AppKit / Foundation / WebKit`；`excludes` 排除 `tkinter / PIL / numpy / pytest / matplotlib / IPython`。
 - `EXE(console=False, name="clash-traffic-monitor-app")` + `COLLECT` + `BUNDLE(name="Clash 流量监控.app")`。
 - `Info.plist` 关键项：`CFBundleIdentifier=local.clash-verge-traffic-monitor`、`CFBundleShortVersionString=1.0.0`、`LSUIElement=true`、`LSMinimumSystemVersion=12.0`、`NSHighResolutionCapable=true`、`NSAppTransportSecurity={"NSAllowsLocalNetworking": true}`（允许 `WKWebView` 访问回环 HTTP 看板）。
-- `packaging/build_app.sh`：`PyInstaller --noconfirm --clean` → 删除 `dist/` 中多余的 onedir 目录 → `codesign --force --deep --sign -`（ad-hoc）→ `codesign --verify --deep --strict` → `ditto -c -k --sequesterRsrc --keepParent` 生成 `dist/Clash 流量监控-1.0.0-macOS-<arch>.zip`。
+- `packaging/build_app.sh`：从 `config.py` 的 `__version__` 解析版本号 → `PyInstaller --noconfirm --clean` → 删除 `dist/` 中多余的 onedir 目录 → `codesign --force --deep --sign -`（ad-hoc）→ `codesign --verify --deep --strict` → `ditto -c -k --sequesterRsrc --keepParent` 生成 `dist/Clash 流量监控-<version>-macOS-<arch>.zip` → `hdiutil create -format UDZO` 生成同名 `.dmg`；`menubar.spec` 的 `APP_VERSION` 同样从 `__version__` 读取，形成单一版本来源。
 - 图标由 `packaging/build_icons.py` 生成：1024 母版（蓝青渐变圆角方形 + 4 根上升圆角柱，末柱琥珀色；柱下柔和投影）→ 10 个 iconset 尺寸 → `iconutil -c icns` 输出 `static/app.icns`；同时输出菜单栏模板图。
 - 运行期不依赖源码树：包内静态资源经 `Path(__file__).parent / "static"` 定位（PyInstaller 重定向至 `Contents/Resources/clash_traffic_monitor/static`）。
 - 已知约束：
   - 通过 `open --args` 启动时参数不会传入应用，需要 `--hidden` / `--window` 时直接运行 `Contents/MacOS/clash-traffic-monitor-app`；
   - 预构建包为 arm64、ad-hoc 签名、未公证；Intel 机器需重新打包；
   - `app.lock` 仅约束 `app` 命令，`run` / `collect` 不参与加锁。
+
+**自动发布 `.github/workflows/release.yml`**
+
+- 触发：推送 `v*` 标签或 Actions 手动触发；权限仅 `contents: write`，运行环境 `macos-latest` + Python 3.13。
+- 流程：`pip install -e ".[app]" pyinstaller pillow numpy` → 全量单测 → 校验 `v${TAG}` 与 `config.py.__version__` 一致 → `python packaging/build_icons.py` → `PYTHON=python packaging/build_app.sh` → 从 `CHANGELOG.md` 提取版本小节（缺失时回退 `[Unreleased]`）生成 `release-notes.md` → `gh release create v${VERSION} dist/*.zip dist/*.dmg --notes-file release-notes.md`（使用内置 `GITHUB_TOKEN`，无需 PAT）。
+- 图标不入库（`.gitignore`），故 CI 每次从 `build_icons.py` 确定性生成；版本单一来源为 `__version__`，避免 tag、Info.plist 与 zip/dmg 文件名漂移。
 
 ---
 

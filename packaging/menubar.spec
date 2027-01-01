@@ -7,6 +7,7 @@
 产物：
     dist/Clash 流量监控.app     可直接双击运行
 """
+import re
 from pathlib import Path
 
 from PyInstaller.utils.hooks import collect_submodules
@@ -14,7 +15,11 @@ from PyInstaller.utils.hooks import collect_submodules
 ROOT = Path(SPECPATH).parent  # noqa: F821  # SPECPATH 由 PyInstaller 注入
 STATIC = ROOT / "clash_traffic_monitor" / "static"
 APP_NAME = "Clash 流量监控"
-APP_VERSION = "1.0.0"
+APP_VERSION = re.search(
+    r'^__version__ = "([^"]+)"',
+    (ROOT / "clash_traffic_monitor" / "config.py").read_text(),
+    re.M,
+).group(1)
 BUNDLE_ID = "local.clash-verge-traffic-monitor"
 EXE_NAME = "clash-traffic-monitor-app"
 
