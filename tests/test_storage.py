@@ -42,7 +42,7 @@ class StorageTests(unittest.TestCase):
 
     def test_creates_parent_dirs_and_schema(self) -> None:
         self.assertTrue(self.db.is_file())
-        self.assertEqual(self.storage.get_meta("schema_version"), 1)
+        self.assertEqual(self.storage.get_meta("schema_version"), 2)
         stats = self.storage.stats()
         self.assertEqual((stats.total_connections, stats.active_connections), (0, 0))
         self.assertIsNone(stats.earliest_started_at)
@@ -135,7 +135,7 @@ class StorageTests(unittest.TestCase):
         self.storage.set_meta("a", "replaced")
         self.assertEqual(self.storage.get_meta("a"), "replaced")
         meta = self.storage.get_all_meta()
-        self.assertEqual(meta["schema_version"], 1)
+        self.assertEqual(meta["schema_version"], 2)
         self.assertEqual(meta["a"], "replaced")
         # 损坏的 JSON 值不会让读取失败
         with self.storage.reading() as db:
@@ -188,6 +188,77 @@ class StorageTests(unittest.TestCase):
             self.storage.get_meta("x")
         with self.assertRaises(StorageError):
             self.storage.sync_snapshot([conn()], 1)
+        with self.assertRaises(StorageError):
+            self.storage.add_node_delays([("日本03", "宝妈云", 80)], at_ms=1)
+
+    def test_node_delays_insert_query_and_dedupe(self) -> None:
+        ts = 1_700_000_000_000
+        inserted = self.storage.add_node_delays(
+            [
+                ("日本03", "宝妈云", 80),
+                ("日本02", "宝妈云", -1),
+                ("日本03", "宝妈云", 999),  # 同批重复节点忽略
+                ("", "宝妈云", 50),  # 空节点名忽略
+                ("香港01", "宝妈云", -20),  # 负值归一为 -1
+            ],
+            at_ms=ts,
+        )
+        self.assertEqual(inserted, 3)
+        # 同一时间戳重复写入被 UNIQUE 约束忽略
+        self.assertEqual(self.storage.add_node_delays([("日本03", "宝妈云", 100)], at_ms=ts), 0)
+
+        rows = self.storage.node_delay_samples(since_ms=ts, until_ms=ts)
+        self.assertEqual(
+            [(r["node"], r["group_name"], r["delay_ms"]) for r in rows],
+            [("日本03", "宝妈云", 80), ("日本02", "宝妈云", -1), ("香港01", "宝妈云", -1)],
+        )
+        self.assertEqual(self.storage.node_delay_samples(node="日本03", since_ms=ts)[0]["delay_ms"], 80)
+        self.assertEqual(self.storage.node_delay_samples(group_name="宝妈云", until_ms=ts), rows)
+        self.assertEqual(self.storage.node_delay_samples(since_ms=ts + 1), [])
+
+        ts2 = ts + 60_000
+        self.assertEqual(self.storage.add_node_delays([("日本03", "宝妈云", 120)], at_ms=ts2), 1)
+        latest = self.storage.node_delay_samples(node="日本03", since_ms=ts)
+        self.assertEqual([r["delay_ms"] for r in latest], [80, 120])
+        self.assertEqual(latest[1]["at_ms"], ts2)
+
+    def test_node_delays_retention_and_prune(self) -> None:
+        day_ms = 86_400_000
+        t0 = 1_700_000_000_000
+        self.storage.add_node_delays([("日本03", "宝妈云", 80)], at_ms=t0)
+        # 8 天后写入新样本时自动清理超过 7 天的旧样本
+        t1 = t0 + 8 * day_ms
+        self.storage.add_node_delays([("日本03", "宝妈云", 90)], at_ms=t1)
+        rows = self.storage.node_delay_samples()
+        self.assertEqual([r["at_ms"] for r in rows], [t1])
+
+        # prune_node_delays 清理超过 7 天的样本并返回删除条数
+        self.assertEqual(self.storage.prune_node_delays(now_ms=t1 + 6 * day_ms), 0)
+        self.assertEqual(self.storage.prune_node_delays(now_ms=t1 + 8 * day_ms), 1)
+        self.assertEqual(self.storage.node_delay_samples(), [])
+
+        # prune 也会按固定 7 天保留期清理节点延迟
+        self.storage.add_node_delays([("日本02", "宝妈云", 70)], at_ms=t0 + 29 * day_ms)
+        self.storage.add_node_delays([("日本01", "宝妈云", 60)], at_ms=t0 + 20 * day_ms)
+        self.assertEqual(
+            {r["node"] for r in self.storage.node_delay_samples()}, {"日本01", "日本02"}
+        )
+        self.storage.prune(30, now_ms=t0 + 29 * day_ms)
+        names = {r["node"] for r in self.storage.node_delay_samples()}
+        self.assertEqual(names, {"日本02"})
+
+    def test_schema_version_migrates_from_v1(self) -> None:
+        with self.storage.reading() as db:
+            db.execute("UPDATE meta SET value = ? WHERE key = 'schema_version'", (json.dumps(1),))
+            db.commit()
+        self.storage.close()
+        reopened = Storage(self.db)
+        try:
+            self.assertEqual(reopened.get_meta("schema_version"), 2)
+            self.assertEqual(reopened.add_node_delays([("日本03", "宝妈云", 80)], at_ms=123), 1)
+        finally:
+            reopened.close()
+            self.storage = Storage(self.db)
 
 
 if __name__ == "__main__":

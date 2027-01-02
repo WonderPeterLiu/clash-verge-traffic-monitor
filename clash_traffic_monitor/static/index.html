@@ -134,6 +134,26 @@ body.is-loading .progress{opacity:1}
 .proxy-event.ok .tag{color:var(--ok);background:var(--ok-soft);border-color:color-mix(in srgb,var(--ok) 25%,transparent)}
 .proxy-event.err .tag{color:var(--err);background:var(--err-soft);border-color:color-mix(in srgb,var(--err) 25%,transparent)}
 .proxy-event .txt{min-width:0;overflow-wrap:anywhere;color:var(--text)}
+.delay-panel{margin-top:10px;border:1px solid var(--line);border-radius:12px;background:var(--panel-2);padding:9px 11px}
+.delay-panel[hidden]{display:none}
+.delay-head{display:flex;flex-wrap:wrap;align-items:flex-start;justify-content:space-between;gap:6px 10px}
+.delay-head h3{font-size:13px;font-weight:700}
+.delay-sub{font-weight:400;font-size:12px;color:var(--muted);margin-left:4px}
+.delay-hint{font-size:12px;color:var(--muted);line-height:1.6;margin-top:2px;overflow-wrap:anywhere}
+.delay-body{margin-top:8px;display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:6px 10px}
+.delay-body[hidden]{display:none}
+.delay-row{display:grid;grid-template-columns:minmax(0,1fr) 88px auto;grid-template-areas:"name spark val" "meta meta meta";align-items:center;gap:2px 8px;padding:6px 8px;border-radius:9px;border:1px solid var(--line);background:var(--panel);min-width:0}
+.delay-name{grid-area:name;font-weight:600;font-size:12.5px;min-width:0;overflow-wrap:anywhere;display:flex;flex-wrap:wrap;align-items:center;gap:3px 6px}
+.delay-spark{grid-area:spark;width:88px;height:26px;display:block;overflow:visible}
+.delay-spark polyline{fill:none;stroke:var(--muted);stroke-width:1.5;stroke-linejoin:round;stroke-linecap:round;vector-effect:non-scaling-stroke}
+.delay-row.ok .delay-spark polyline{stroke:var(--ok)}
+.delay-row.warn .delay-spark polyline{stroke:var(--warn)}
+.delay-row.err .delay-spark polyline{stroke:var(--err)}
+.delay-val{grid-area:val;font-weight:700;font-size:12.5px;white-space:nowrap;text-align:right;font-variant-numeric:tabular-nums;color:var(--muted)}
+.delay-row.ok .delay-val{color:var(--ok)}
+.delay-row.warn .delay-val{color:var(--warn)}
+.delay-row.err .delay-val{color:var(--err)}
+.delay-meta{grid-area:meta;font-size:11.5px;color:var(--muted);overflow-wrap:anywhere}
 .btn.danger{color:var(--err);border-color:color-mix(in srgb,var(--err) 40%,transparent);background:var(--panel)}
 .btn.danger:hover{border-color:var(--err);background:var(--err-soft)}
 .btn.danger.armed{background:var(--err);border-color:var(--err);color:#fff}
@@ -206,6 +226,11 @@ input::placeholder{color:var(--faint)}
 .tt-dot.down{background:var(--c-down)}
 .tt-dot.up{background:var(--c-up)}
 .trend-foot{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px 14px;margin-top:10px}
+.trend-compare{display:flex;flex-wrap:wrap;align-items:center;gap:6px 12px;margin:0 0 10px;padding:7px 10px;border:1px solid var(--line);border-radius:10px;background:var(--panel-2);font-size:12.5px;color:var(--muted);line-height:1.6}
+.trend-compare[hidden]{display:none}
+.trend-compare b{color:var(--text);font-weight:600}
+.trend-compare .delta{font-weight:700;padding:1px 8px;border-radius:999px;font-size:12px;color:var(--accent);background:var(--accent-soft);border:1px solid color-mix(in srgb,var(--accent) 25%,transparent)}
+.trend-compare .delta.flat{color:var(--muted);background:var(--panel);border-color:var(--line)}
 .note{font-size:12.5px;color:var(--muted)}
 .note summary{cursor:pointer;color:var(--muted);font-weight:500;width:max-content}
 .note summary:hover{color:var(--accent)}
@@ -258,7 +283,11 @@ input::placeholder{color:var(--faint)}
 .rank-track{display:block;height:5px;border-radius:999px;background:var(--panel-2);margin:5px 0 4px 31px;overflow:hidden}
 .rank-fill{display:block;height:100%;width:var(--w,0%);border-radius:999px;background:var(--accent);transform-origin:left center}
 .rank-fill.anim{animation:growX .5s cubic-bezier(.22,.61,.36,1) both}
-.rank-meta{display:flex;justify-content:space-between;gap:10px;margin-left:31px;font-size:12px;color:var(--muted)}
+.rank-meta{display:flex;flex-wrap:wrap;justify-content:space-between;gap:2px 10px;margin-left:31px;font-size:12px;color:var(--muted)}
+.rank-delta{color:var(--accent);font-weight:600}
+.rank-others{margin-top:8px;padding:6px 9px;border:1px dashed var(--line-strong);border-radius:9px;font-size:12px;color:var(--muted);line-height:1.6}
+.rank-others[hidden]{display:none}
+.rank-others b{color:var(--text);font-weight:600}
 .rank-hint{font-size:12.5px;color:var(--muted)}
 
 /* ---------- 明细表 ---------- */
@@ -482,6 +511,16 @@ input::placeholder{color:var(--faint)}
       </div>
     </div>
     <div class="proxy-facts" id="proxyFacts" aria-label="代理状态明细"></div>
+    <div class="delay-panel" id="delayPanel" hidden>
+      <div class="delay-head">
+        <div>
+          <h3>节点延迟 <span class="delay-sub" id="delaySub">近 7 天</span></h3>
+          <div class="delay-hint" id="delayHint"></div>
+        </div>
+        <button type="button" class="btn tiny" id="delayToggle" aria-expanded="true" aria-controls="delayBody">收起</button>
+      </div>
+      <div class="delay-body" id="delayBody" aria-label="节点延迟与近 7 天趋势"></div>
+    </div>
     <div class="proxy-policy" id="proxyPolicy" hidden>
       <span class="policy-label">自动守护策略</span>
       <label class="policy-switch"><input type="checkbox" id="policyAutoEnsure"><span>自动开启代理</span></label>
@@ -660,6 +699,7 @@ input::placeholder{color:var(--faint)}
           <span><i class="lg-up" aria-hidden="true"></i>上传</span>
         </div>
       </div>
+      <div class="trend-compare" id="trendCompare" hidden></div>
       <div class="chart-wrap" id="trendChart"></div>
       <p class="sr-only" id="trendAria">流量趋势图</p>
       <div class="trend-foot">
@@ -708,6 +748,7 @@ input::placeholder{color:var(--faint)}
       </div>
       <div id="rankPanel" role="tabpanel" aria-labelledby="tab-nodes">
         <ul class="rank-list" id="rankList"></ul>
+        <div class="rank-others" id="rankOthers" hidden></div>
       </div>
     </section>
 
@@ -823,6 +864,8 @@ input::placeholder{color:var(--faint)}
   var lastRankAnimKey = '';
   var lastOverviewSig = '';
   var proxyData = null;
+  var delayData = null;
+  var delayCollapsed = false;
   var proxyPollTimer = null;
   var proxyLocalMsg = null;
   var stopArmedUntil = 0;
@@ -1196,6 +1239,104 @@ input::placeholder{color:var(--faint)}
       proxyPollTimer = setTimeout(function () { loadProxyOnly(); }, 1500);
     }
     renderMonitor();
+  }
+
+  function delayTone(node, threshold) {
+    if (!node || node.latest_at == null) return 'none';
+    var delay = Number(node.latest_ms);
+    if (delay > 0 && delay <= threshold) return 'ok';
+    if (delay > threshold) return 'warn';
+    return 'err';
+  }
+
+  function delaySparkSvg(node, since, until, bucketMs) {
+    var history = (node && Array.isArray(node.history)) ? node.history : [];
+    var span = Math.max(1, until - since);
+    var points = [];
+    var maxVal = 0;
+    for (var i = 0; i < history.length; i++) {
+      var h = history[i];
+      if (h && h.avg_ms != null) {
+        maxVal = Math.max(maxVal, Number(h.avg_ms));
+        points.push({ bucket: Number(h.bucket), avg: Number(h.avg_ms) });
+      }
+    }
+    if (!points.length) return '';
+    var scale = Math.max(maxVal * 1.15, 10);
+    var coords = [];
+    for (var j = 0; j < points.length; j++) {
+      var x = ((points[j].bucket + (bucketMs || 3600000) / 2 - since) / span) * 100;
+      x = clamp(x, 0, 100);
+      var y = 25 - clamp(points[j].avg / scale, 0, 1) * 22;
+      coords.push(x.toFixed(2) + ',' + y.toFixed(2));
+    }
+    if (coords.length === 1) {
+      var first = coords[0].split(',');
+      var fx = Number(first[0]);
+      coords.unshift(Math.max(0, fx - 1).toFixed(2) + ',' + first[1]);
+      coords.push(Math.min(100, fx + 1).toFixed(2) + ',' + first[1]);
+    }
+    return '<svg class="delay-spark" viewBox="0 0 100 28" preserveAspectRatio="none" role="img" aria-label="' +
+      esc((node.name || '节点') + ' 近 7 天平均延迟趋势') + '"><polyline points="' + coords.join(' ') + '"></polyline></svg>';
+  }
+
+  function renderDelays(data) {
+    delayData = data || null;
+    var panel = $('#delayPanel');
+    if (!panel) return;
+    if (!data || !Array.isArray(data.nodes)) {
+      panel.hidden = true;
+      return;
+    }
+    panel.hidden = false;
+    var nodes = data.nodes;
+    var since = Number(data.since) || 0;
+    var until = Number(data.until) || Date.now();
+    var bucketMs = Number(data.bucket_ms) || 3600000;
+    var threshold = Number(data.latency_threshold_ms) || 3000;
+    var retention = Number(data.retention_days) || 7;
+    var interval = Number(data.sample_interval_seconds) || 0;
+    var intervalText = interval >= 60 ? Math.round(interval / 60) + ' 分钟' : (interval ? interval + ' 秒' : '固定间隔');
+    var okCount = 0;
+    var html = '';
+    for (var i = 0; i < nodes.length; i++) {
+      var node = nodes[i] || {};
+      var tone = delayTone(node, threshold);
+      if (tone === 'ok') okCount += 1;
+      var latestText = node.latest_ms > 0 ? (fmtInt(node.latest_ms) + ' ms') : (node.latest_at != null ? '超时' : '—');
+      var meta = [];
+      if (node.latest_at != null) meta.push(fmtTime(node.latest_at, 'short') + ' 采样');
+      if (node.avg_ms != null) meta.push('均值 ' + fmtInt(node.avg_ms) + ' ms');
+      if (node.min_ms != null && node.max_ms != null) meta.push(fmtInt(node.min_ms) + '–' + fmtInt(node.max_ms) + ' ms');
+      if (node.samples) meta.push('成功率 ' + Math.round((Number(node.success_rate) || 0) * 100) + '%（' + fmtInt(node.samples) + ' 次）');
+      html += '<div class="delay-row ' + tone + (node.is_current ? ' is-current' : '') + '">' +
+        '<div class="delay-name"><span>' + esc(node.name || '未知节点') + '</span>' +
+        (node.is_current ? '<span class="badge proxy">当前</span>' : '') + '</div>' +
+        delaySparkSvg(node, since, until, bucketMs) +
+        '<div class="delay-val">' + esc(latestText) + '</div>' +
+        '<div class="delay-meta">' + esc(meta.join(' · ') || '暂无采样') + '</div>' +
+        '</div>';
+    }
+    $('#delaySub').textContent = '近 ' + retention + ' 天 · ' + nodes.length + ' 个节点';
+    var hint;
+    if (!nodes.length) {
+      hint = data.available
+        ? '暂无延迟采样数据：代理守护运行后每 ' + intervalText + ' 自动测速一次，保留 ' + retention + ' 天。'
+        : '暂无延迟采样数据：请使用 run 或 app 模式启动代理守护，每 ' + intervalText + ' 自动测速并保留 ' + retention + ' 天。';
+    } else {
+      hint = '每 ' + intervalText + ' 自动测速 · 保留 ' + retention + ' 天' +
+        (data.group ? ' · 策略组「' + data.group + '」' : '') +
+        (data.current_node ? ' · 当前节点「' + data.current_node + '」' : '') +
+        ' · 正常 ' + okCount + '/' + nodes.length;
+    }
+    $('#delayHint').textContent = hint;
+    var body = $('#delayBody');
+    body.innerHTML = html;
+    body.hidden = delayCollapsed || !nodes.length;
+    var toggle = $('#delayToggle');
+    toggle.hidden = !nodes.length;
+    toggle.textContent = delayCollapsed ? '展开' : '收起';
+    toggle.setAttribute('aria-expanded', delayCollapsed ? 'false' : 'true');
   }
 
   function loadProxyOnly() {
@@ -1980,6 +2121,31 @@ input::placeholder{color:var(--faint)}
   // ------------------------------------------------------------------
   // 趋势图
   // ------------------------------------------------------------------
+  function renderTrendCompare(data, total) {
+    var el = $('#trendCompare');
+    if (!el) return;
+    var cmp = data && data.compare;
+    if (!cmp) { el.hidden = true; el.innerHTML = ''; return; }
+    var prev = cmp.totals || {};
+    var prevTotal = Number(prev.total) || 0;
+    var curTotal = Number(total) || 0;
+    var range = fmtTime(cmp.start_ms, 'short') + ' ~ ' + fmtTime(cmp.end_ms, 'short');
+    var html = '<span>上一周期 <b>' + esc(range) + '</b></span>' +
+      '<span>上一周期流量 <b>' + formatBytes(prevTotal) + '</b>（' + fmtInt(prev.connections || 0) + ' 条连接）</span>';
+    if (cmp.delta_ratio == null || prevTotal <= 0) {
+      var deltaText = '上一周期无数据';
+      if (curTotal > 0) deltaText += '（本周期 ' + formatBytes(curTotal) + '）';
+      html += '<span class="delta flat">' + esc(deltaText) + '</span>';
+    } else {
+      var ratio = Number(cmp.delta_ratio) || 0;
+      var deltaBytes = Number(cmp.delta_bytes) || 0;
+      var sign = deltaBytes > 0 ? '+' : (deltaBytes < 0 ? '-' : '');
+      html += '<span class="delta">环比 ' + sign + Math.abs(ratio * 100).toFixed(1) + '%（' + sign + formatBytes(Math.abs(deltaBytes)) + '）</span>';
+    }
+    el.innerHTML = html;
+    el.hidden = false;
+  }
+
   function renderTrend(data, allowAnim) {
     trendData = data;
     var wrap = $('#trendChart');
@@ -1990,6 +2156,7 @@ input::placeholder{color:var(--faint)}
     var total = 0, upTotal = 0, downTotal = 0;
     pts.forEach(function (p) { total += p.total; upTotal += p.upload; downTotal += p.download; });
     var itxt = intervalLabel(data && data.interval);
+    renderTrendCompare(data, total);
 
     if (!pts.length || total === 0) {
       metaEl.textContent = '粒度：' + itxt + ' · 该时间范围内暂无流量';
@@ -2150,8 +2317,10 @@ input::placeholder{color:var(--faint)}
     lastRankAnimKey = animKey;
     var fillClass = anim ? 'rank-fill anim' : 'rank-fill';
 
+    var othersEl = $('#rankOthers');
     if (!items.length) {
       listEl.innerHTML = '<li>' + emptyHtml('暂无排行数据', '当前时间范围与筛选条件下没有连接记录。') + '</li>';
+      if (othersEl) { othersEl.hidden = true; othersEl.innerHTML = ''; }
       return;
     }
     var max = 1;
@@ -2160,22 +2329,44 @@ input::placeholder{color:var(--faint)}
       var w = clamp((it.total || 0) / max * 100, 0, 100);
       var sub = '';
       if (tab === 'nodes') {
-        sub = it.subscription ? '订阅：' + esc(it.subscription) : '订阅：—';
+        sub = (it.subscription ? '订阅：' + esc(it.subscription) : '订阅：—') + ' · ' + fmtInt(it.connections) + ' 个连接';
       } else if (tab === 'subscriptions') {
         sub = it.key === '直连' || it.key === '拦截' || it.key === '未识别订阅' ? '内置分类' : '代理订阅';
         sub += ' · ' + fmtInt(it.connections) + ' 个连接';
       } else {
         sub = fmtInt(it.connections) + ' 个连接' + (it.active ? ' · 活跃 ' + fmtInt(it.active) : '');
       }
+      var metaParts = ['<span>' + sub + '</span>'];
+      if (it.avg_bytes != null) metaParts.push('<span>均 ' + formatBytes(it.avg_bytes) + '/条</span>');
+      if (it.prev_total != null) {
+        if (it.delta_ratio == null) {
+          metaParts.push('<span title="上一周期 ' + esc(formatBytes(it.prev_total)) + '">上期无数据</span>');
+        } else {
+          var pct = Number(it.delta_ratio) * 100;
+          var sign = pct > 0 ? '+' : (pct < 0 ? '-' : '');
+          metaParts.push('<span class="rank-delta" title="上一周期 ' + esc(formatBytes(it.prev_total)) + '（差 ' + esc((it.delta_bytes >= 0 ? '+' : '-') + formatBytes(Math.abs(it.delta_bytes || 0))) + '）">环比 ' + sign + Math.abs(pct).toFixed(1) + '%</span>');
+        }
+      }
+      metaParts.push('<span>占筛选范围 ' + formatPct(it.share) + '</span>');
       var active = activeValue && activeValue === it.key;
       return '<li><button type="button" class="rank-row' + (active ? ' is-active' : '') + '" data-idx="' + i + '" aria-pressed="' + (active ? 'true' : 'false') + '" title="点击按此' + DIM_LABELS[tab] + '筛选">' +
         '<span class="rank-top"><span class="rank-pos' + (i < 3 ? ' top' : '') + '">' + (i + 1) + '</span>' +
         '<span class="rank-name">' + esc(it.key) + '</span>' +
         '<span class="rank-val">' + formatBytes(it.total) + '</span></span>' +
         '<span class="rank-track"><span class="' + fillClass + '" style="--w:' + w.toFixed(2) + '%"></span></span>' +
-        '<span class="rank-meta"><span>' + sub + '</span><span>占筛选范围 ' + formatPct(it.share) + '</span></span>' +
+        '<span class="rank-meta">' + metaParts.join('') + '</span>' +
         '</button></li>';
     }).join('');
+    if (othersEl) {
+      var others = (data && data.others && data.others[tab]) || null;
+      if (others && others.count > 0) {
+        othersEl.innerHTML = '其余 <b>' + fmtInt(others.count) + '</b> 项合计 <b>' + formatBytes(others.total) + '</b>（占筛选范围 ' + formatPct(others.share) + '，' + fmtInt(others.connections) + ' 个连接）；提高显示条数可展开查看。';
+        othersEl.hidden = false;
+      } else {
+        othersEl.hidden = true;
+        othersEl.innerHTML = '';
+      }
+    }
   }
 
   function selectRankTab(tab, focus) {
@@ -2306,13 +2497,14 @@ input::placeholder{color:var(--faint)}
     var my = ++seq;
     setLoading(true);
     var base = filterParams();
-    var trendQs = filterParams({ interval: state.interval });
+    var trendQs = filterParams({ interval: state.interval, compare: 1 });
     var rankQs = filterParams({ limit: state.limit });
     var detailQs = filterParams({ page: state.page, page_size: state.pageSize, sort: state.sort, order: state.order });
 
     var jobs = {
       status: api('/api/status'),
       proxy: api('/api/proxy/status'),
+      delays: api('/api/proxy/delays'),
       subscriptions: api('/api/subscriptions'),
       notifications: api('/api/notifications'),
       overview: api('/api/overview?' + base.toString()),
@@ -2327,7 +2519,7 @@ input::placeholder{color:var(--faint)}
       setLoading(false);
       var byName = {};
       var errors = [];
-      var labels = { status: '采集状态', proxy: '代理守护', subscriptions: '订阅', notifications: '提醒', overview: '总览', trend: '趋势', rankings: '排行', details: '明细' };
+      var labels = { status: '采集状态', proxy: '代理守护', delays: '节点延迟', subscriptions: '订阅', notifications: '提醒', overview: '总览', trend: '趋势', rankings: '排行', details: '明细' };
       results.forEach(function (r, i) {
         var name = names[i];
         if (r.status === 'fulfilled') {
@@ -2341,6 +2533,7 @@ input::placeholder{color:var(--faint)}
       var sig = viewSignature();
       if (byName.status) renderStatus(byName.status);
       if (byName.proxy) { proxyLocalMsg = null; renderProxy(byName.proxy); }
+      if (byName.delays) renderDelays(byName.delays);
       if (byName.notifications) notificationData = byName.notifications;
       if (byName.subscriptions) renderSubscriptions(byName.subscriptions);
       if (byName.overview) {
@@ -2523,6 +2716,19 @@ input::placeholder{color:var(--faint)}
       if (action === 'update') { sendSubscriptionAction('update', { uid: uid }); return; }
       if (action === 'activate') { sendSubscriptionAction('activate', { uid: uid }); return; }
     });
+
+    // 节点延迟面板折叠
+    var delayToggle = $('#delayToggle');
+    if (delayToggle) {
+      delayToggle.addEventListener('click', function () {
+        delayCollapsed = !delayCollapsed;
+        var body = $('#delayBody');
+        var hasNodes = !!(delayData && Array.isArray(delayData.nodes) && delayData.nodes.length);
+        if (body) body.hidden = delayCollapsed || !hasNodes;
+        delayToggle.textContent = delayCollapsed ? '展开' : '收起';
+        delayToggle.setAttribute('aria-expanded', delayCollapsed ? 'false' : 'true');
+      });
+    }
 
     // 代理守护操作
     $('#proxyTools').addEventListener('click', function (e) {

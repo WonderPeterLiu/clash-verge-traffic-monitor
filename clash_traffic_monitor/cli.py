@@ -28,7 +28,12 @@ from .config import (
     resolve_settings,
 )
 from .guard import GuardError, ProxyGuard
-from .instance import SingleInstanceLock, notify_show_request
+from .instance import (
+    APP_LOCK_NAME,
+    COLLECTOR_LOCK_NAME,
+    SingleInstanceLock,
+    notify_show_request,
+)
 from .notifications import AlertCenter
 from .profiles import ProfilesService
 from .storage import Storage, StorageError, StorageStats
@@ -251,80 +256,111 @@ def _warn_if_public(settings: MonitorSettings) -> None:
         )
 
 
+def _acquire_collector_lock(settings: MonitorSettings) -> tuple[SingleInstanceLock | None, str]:
+    """同一数据目录只允许一个采集实例（app / run / collect 共用 collector.lock）。"""
+    lock = SingleInstanceLock(settings.data_dir, name=COLLECTOR_LOCK_NAME)
+    if lock.acquire():
+        return lock, ""
+    holder = lock.holder_pid()
+    pid_text = f"（pid {holder}）" if holder else ""
+    return (
+        None,
+        f"采集器已在运行{pid_text}，未启动新的采集器；同一数据目录只允许一个采集实例。"
+        "可继续使用已有实例，或先停止后再启动。",
+    )
+
+
 def cmd_collect(settings: MonitorSettings) -> int:
     if settings.clash_dir is None:
         raise ConfigError(
             "未找到 Clash Verge 配置目录。请确认已安装并运行 Clash Verge，"
             "或使用 --clash-dir / CVTM_CLASH_DIR 指定。"
         )
-    storage = Storage(settings.db_path)
+    lock, message = _acquire_collector_lock(settings)
+    if lock is None:
+        print(message, flush=True)
+        return 1
+    storage: Storage | None = None
     stop_event = threading.Event()
     try:
-        Collector(settings, storage).run(stop_event)
-    except KeyboardInterrupt:
-        stop_event.set()
+        storage = Storage(settings.db_path)
+        try:
+            Collector(settings, storage).run(stop_event)
+        except KeyboardInterrupt:
+            stop_event.set()
+        finally:
+            storage.close()
+        return 0
     finally:
-        storage.close()
-    return 0
+        lock.release()
 
 
 def cmd_run(settings: MonitorSettings, *, open_browser: bool) -> int:
-    storage = Storage(settings.db_path)
+    lock, message = _acquire_collector_lock(settings)
+    if lock is None:
+        print(message, flush=True)
+        return 1
+    storage: Storage | None = None
     guard: ProxyGuard | None = None
     profiles: ProfilesService | None = None
     try:
-        alerts = _create_alerts(settings, storage)
-        guard = _create_guard(settings, storage, alerts)
-        profiles = _create_profiles(settings, storage=storage, alerts=alerts)
-        server = create_server(settings, storage, guard=guard, profiles=profiles, alerts=alerts)
-    except Exception:
-        storage.close()
-        raise
-    collector = Collector(settings, storage)
-    stop_event = threading.Event()
-    thread = threading.Thread(target=_collector_thread, args=(collector, stop_event), name="collector", daemon=True)
-    thread.start()
-    guard_thread: threading.Thread | None = None
-    if guard is not None:
-        guard_thread = threading.Thread(
-            target=_guard_thread, args=(guard, stop_event), name="guard", daemon=True
-        )
-        guard_thread.start()
-    if profiles is not None:
-        profiles.start_scheduler(stop_event)
-    url = dashboard_url(settings)
-    _warn_if_public(settings)
-    print(f"流量看板已启动：{url}", flush=True)
-    if guard is not None:
-        state_desc = "监测已关闭（guard.enabled=false）" if not guard.enabled else f"每 {guard.interval:g} 秒检测一次，仅手动操作"
-        print(f"代理守护：{state_desc}。", flush=True)
-    if profiles is not None:
-        auto_desc = "已开启（Clash Verge 未运行时生效）" if profiles.auto_update_enabled else "已关闭"
-        print(f"订阅后台任务：自动更新{auto_desc}，每 {profiles.auto_update_check_interval:g} 秒检查一次。", flush=True)
-    if settings.clash_dir is None:
-        print("提示：尚未找到 Clash Verge 配置目录，看板先展示历史数据；采集线程会自动重试。", flush=True)
-    print("按 Ctrl+C 停止采集与看板。", flush=True)
-    if open_browser:
-        threading.Timer(0.5, lambda: webbrowser.open(url)).start()
-    try:
-        server.serve_forever(poll_interval=0.4)
-    except KeyboardInterrupt:
-        pass
-    finally:
-        stop_event.set()
+        try:
+            storage = Storage(settings.db_path)
+            alerts = _create_alerts(settings, storage)
+            guard = _create_guard(settings, storage, alerts)
+            profiles = _create_profiles(settings, storage=storage, alerts=alerts)
+            server = create_server(settings, storage, guard=guard, profiles=profiles, alerts=alerts)
+        except Exception:
+            if storage is not None:
+                storage.close()
+            raise
+        collector = Collector(settings, storage)
+        stop_event = threading.Event()
+        thread = threading.Thread(target=_collector_thread, args=(collector, stop_event), name="collector", daemon=True)
+        thread.start()
+        guard_thread: threading.Thread | None = None
+        if guard is not None:
+            guard_thread = threading.Thread(
+                target=_guard_thread, args=(guard, stop_event), name="guard", daemon=True
+            )
+            guard_thread.start()
         if profiles is not None:
-            profiles.stop_scheduler(timeout=2.0)
+            profiles.start_scheduler(stop_event)
+        url = dashboard_url(settings)
+        _warn_if_public(settings)
+        print(f"流量看板已启动：{url}", flush=True)
         if guard is not None:
-            guard.wake()
-        thread.join(timeout=6.0)
-        if guard_thread is not None:
-            guard_thread.join(timeout=3.0)
-        if guard is not None:
-            guard.wait_idle(timeout=4.0)
-        server.server_close()
-        storage.close()
-        print("已停止。", flush=True)
-    return 0
+            state_desc = "监测已关闭（guard.enabled=false）" if not guard.enabled else f"每 {guard.interval:g} 秒检测一次，仅手动操作"
+            print(f"代理守护：{state_desc}。", flush=True)
+        if profiles is not None:
+            auto_desc = "已开启（Clash Verge 未运行时生效）" if profiles.auto_update_enabled else "已关闭"
+            print(f"订阅后台任务：自动更新{auto_desc}，每 {profiles.auto_update_check_interval:g} 秒检查一次。", flush=True)
+        if settings.clash_dir is None:
+            print("提示：尚未找到 Clash Verge 配置目录，看板先展示历史数据；采集线程会自动重试。", flush=True)
+        print("按 Ctrl+C 停止采集与看板。", flush=True)
+        if open_browser:
+            threading.Timer(0.5, lambda: webbrowser.open(url)).start()
+        try:
+            server.serve_forever(poll_interval=0.4)
+        except KeyboardInterrupt:
+            pass
+        finally:
+            stop_event.set()
+            if profiles is not None:
+                profiles.stop_scheduler(timeout=2.0)
+            if guard is not None:
+                guard.wake()
+            thread.join(timeout=6.0)
+            if guard_thread is not None:
+                guard_thread.join(timeout=3.0)
+            if guard is not None:
+                guard.wait_idle(timeout=4.0)
+            server.server_close()
+            storage.close()
+            print("已停止。", flush=True)
+        return 0
+    finally:
+        lock.release()
 
 
 def cmd_serve(settings: MonitorSettings, *, open_browser: bool) -> int:
@@ -384,7 +420,7 @@ def cmd_app(settings: MonitorSettings, *, hidden: bool = False, start_window: bo
         raise ConfigError("app 子命令仅支持 macOS；其他平台请使用 run 子命令，在浏览器查看看板。")
     if getattr(sys, "frozen", False):
         _configure_app_logging(settings.data_dir)
-    lock = SingleInstanceLock(settings.data_dir)
+    lock = SingleInstanceLock(settings.data_dir, name=APP_LOCK_NAME)
     if not lock.acquire():
         holder = lock.holder_pid()
         notified = notify_show_request(holder) if holder and holder != os.getpid() else False
@@ -393,6 +429,11 @@ def cmd_app(settings: MonitorSettings, *, hidden: bool = False, start_window: bo
         else:
             print("应用已在运行，请在菜单栏中打开看板。", flush=True)
         return 0
+    collector_lock, message = _acquire_collector_lock(settings)
+    if collector_lock is None:
+        lock.release()
+        print(message, flush=True)
+        return 1
 
     storage: Storage | None = None
     server: Any = None
@@ -438,6 +479,7 @@ def cmd_app(settings: MonitorSettings, *, hidden: bool = False, start_window: bo
                 storage.close()
             except Exception:  # noqa: BLE001
                 pass
+        collector_lock.release()
         lock.release()
 
     try:

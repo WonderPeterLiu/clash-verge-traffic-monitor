@@ -278,6 +278,9 @@ class ProxyGuard:
         self.probe_timeout_ms = int(
             _safe_timeout(guard_cfg.get("probe_timeout_ms"), 5000.0, 500.0, 30000.0)
         )
+        self.delay_sample_interval = int(
+            _safe_timeout(guard_cfg.get("delay_sample_interval"), 300.0, 60.0, 3600.0)
+        )
         self.selector_group = str(guard_cfg.get("selector_group") or "").strip()
         self.app_path = str(guard_cfg.get("app_path") or "").strip()
         try:
@@ -322,6 +325,8 @@ class ProxyGuard:
 
         self._state_lock = threading.RLock()
         self._sample_lock = threading.Lock()
+        self._delay_lock = threading.Lock()
+        self._last_delay_sample: float | None = None
         self._action_lock = threading.Lock()
         self._action_thread: threading.Thread | None = None
         self._wake_condition = threading.Condition()
@@ -731,6 +736,61 @@ class ProxyGuard:
         except StorageError:
             logger.debug("写入代理守护状态失败", exc_info=False)
 
+    def sample_delays(self) -> dict[str, Any] | None:
+        """对当前策略组的候选节点逐个测速并写入延迟历史（保留 7 天）。
+
+        控制接口不可用或未找到可用策略组时返回 None；否则返回本轮采样摘要，
+        其中 delay_ms=-1 表示测速超时或失败。
+        """
+        with self._delay_lock:
+            api_ok, _configs, _error = self._probe_api()
+            if not api_ok or self._client is None:
+                return None
+            client = self._client
+            try:
+                proxies = client.get_proxies()
+            except Exception:  # noqa: BLE001
+                self._client = None
+                return None
+            group, info, _group_error = self._pick_group(proxies)
+            if not group or not isinstance(info, dict):
+                return None
+            nodes: list[str] = []
+            for node in info.get("all") or []:
+                if isinstance(node, str) and is_candidate_node(node) and node not in nodes:
+                    nodes.append(node)
+            checked_at = int(self._clock() * 1000)
+            if not nodes:
+                return {"checked_at": checked_at, "group": group, "nodes": []}
+            delays = self._measure_all(client, nodes)
+            rows = [(name, group, delays.get(name, -1)) for name in nodes]
+            try:
+                self.storage.add_node_delays(rows, at_ms=checked_at)
+            except StorageError:
+                logger.warning("写入节点延迟历史失败", exc_info=False)
+            summary_nodes = []
+            for name in nodes:
+                delay = max(-1, int(delays.get(name, -1)))
+                summary_nodes.append(
+                    {"name": name, "delay_ms": delay, "ok": 0 < delay <= self.latency_threshold_ms}
+                )
+            return {"checked_at": checked_at, "group": group, "nodes": summary_nodes}
+
+    def _maybe_sample_delays(self) -> None:
+        if not self.enabled or self.delay_sample_interval <= 0:
+            return
+        now = self._monotonic()
+        if (
+            self._last_delay_sample is not None
+            and now - self._last_delay_sample < self.delay_sample_interval
+        ):
+            return
+        self._last_delay_sample = now
+        try:
+            self.sample_delays()
+        except Exception:  # noqa: BLE001
+            logger.warning("节点延迟采样失败", exc_info=False)
+
     def _loop_sample(self) -> None:
         with self._state_lock:
             if self._action and self._action.get("running"):
@@ -863,10 +923,16 @@ class ProxyGuard:
             logger.info("代理守护已关闭（guard.enabled=false），不启动监听")
             return
         self._started = True
-        logger.info("代理守护启动（检测间隔 %.0f 秒，在线探测=%s）", self.interval, self.online_probe)
+        logger.info(
+            "代理守护启动（检测间隔 %.0f 秒，延迟采样间隔 %d 秒，在线探测=%s）",
+            self.interval,
+            self.delay_sample_interval,
+            self.online_probe,
+        )
         try:
             while not stop_event.is_set():
                 self._loop_sample()
+                self._maybe_sample_delays()
                 try:
                     self.policy_tick()
                 except Exception:  # noqa: BLE001
@@ -1187,10 +1253,11 @@ class ProxyGuard:
             return -1
         return int(delay)
 
-    def _measure_many(self, client: Any, names: list[str]) -> dict[str, int]:
+    def _measure_all(self, client: Any, names: list[str]) -> dict[str, int]:
+        """并发测量节点延迟，返回全部节点的结果（失败/超时为 -1）。"""
         if not names:
             return {}
-        healthy: dict[str, int] = {}
+        results: dict[str, int] = {}
         workers = min(6, len(names))
         with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="guard-delay") as pool:
             futures = {pool.submit(self._measure_one, client, name): name for name in names}
@@ -1200,9 +1267,15 @@ class ProxyGuard:
                     delay = int(future.result())
                 except Exception:  # noqa: BLE001
                     delay = -1
-                if 0 < delay <= self.latency_threshold_ms:
-                    healthy[name] = delay
-        return healthy
+                results[name] = delay
+        return results
+
+    def _measure_many(self, client: Any, names: list[str]) -> dict[str, int]:
+        return {
+            name: delay
+            for name, delay in self._measure_all(client, names).items()
+            if 0 < delay <= self.latency_threshold_ms
+        }
 
     def _action_fix(self) -> GuardActionResult:
         state = self.sample()

@@ -12,7 +12,8 @@ from typing import Any, Iterable, Iterator
 
 from .models import ObservedConnection
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
+NODE_DELAY_RETENTION_DAYS = 7
 
 
 class StorageError(RuntimeError):
@@ -102,6 +103,17 @@ CREATE TABLE IF NOT EXISTS notifications (
 );
 CREATE INDEX IF NOT EXISTS idx_notifications_at ON notifications (at_ms);
 CREATE INDEX IF NOT EXISTS idx_notifications_dedupe ON notifications (dedupe_key, at_ms);
+
+CREATE TABLE IF NOT EXISTS node_delays (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    at_ms       INTEGER NOT NULL,
+    node        TEXT NOT NULL,
+    group_name  TEXT NOT NULL DEFAULT '',
+    delay_ms    INTEGER NOT NULL CHECK (delay_ms >= -1),
+    UNIQUE(at_ms, node, group_name)
+);
+CREATE INDEX IF NOT EXISTS idx_node_delays_at ON node_delays (at_ms);
+CREATE INDEX IF NOT EXISTS idx_node_delays_node_at ON node_delays (node, at_ms);
 """
 
 _UPSERT_SQL = """
@@ -184,6 +196,11 @@ class Storage:
                     version = 0
                 if version > SCHEMA_VERSION:
                     raise StorageError(f"数据库结构版本 {version} 高于当前程序支持的版本 {SCHEMA_VERSION}")
+                if version < SCHEMA_VERSION:
+                    self._conn.execute(
+                        "UPDATE meta SET value = ?, updated_at = ? WHERE key = 'schema_version'",
+                        (json.dumps(SCHEMA_VERSION), _now_ms()),
+                    )
 
     def close(self) -> None:
         with self._lock:
@@ -298,6 +315,10 @@ class Storage:
                     self._conn.execute(
                         "DELETE FROM notifications WHERE id NOT IN "
                         "(SELECT id FROM notifications ORDER BY id DESC LIMIT 500)"
+                    )
+                    self._conn.execute(
+                        "DELETE FROM node_delays WHERE at_ms < ?",
+                        (now_ms - NODE_DELAY_RETENTION_DAYS * 86_400_000,),
                     )
                     return int(cursor.rowcount)
             except sqlite3.Error as exc:
@@ -475,6 +496,116 @@ class Storage:
             }
             for row in rows
         ]
+
+    # ------------------------------------------------------------------
+    # 节点延迟采样（保留 7 天）
+    # ------------------------------------------------------------------
+
+    def add_node_delays(
+        self, rows: Iterable[tuple[str, str, int]], at_ms: int | None = None
+    ) -> int:
+        """记录一轮节点延迟采样 (node, group_name, delay_ms)；delay_ms=-1 表示测速超时/失败。
+
+        写入时顺带清理超过 7 天的旧样本，使延迟历史始终只保留最近 NODE_DELAY_RETENTION_DAYS 天。
+        """
+        ts = _now_ms() if at_ms is None else int(at_ms)
+        payload: list[tuple[str, str, int, int]] = []
+        seen: set[tuple[str, str]] = set()
+        for node, group_name, delay_ms in rows:
+            name = str(node or "").strip()
+            if not name:
+                continue
+            group = str(group_name or "").strip()
+            key = (name, group)
+            if key in seen:
+                continue
+            seen.add(key)
+            try:
+                delay = int(delay_ms)
+            except (TypeError, ValueError):
+                delay = -1
+            payload.append((ts, name, group, max(-1, delay)))
+        if not payload:
+            return 0
+        with self._lock:
+            if self._conn is None:
+                raise StorageError("数据库已关闭")
+            try:
+                with self._conn:
+                    before = int(self._conn.execute("SELECT COUNT(*) FROM node_delays").fetchone()[0])
+                    self._conn.executemany(
+                        "INSERT OR IGNORE INTO node_delays (at_ms, node, group_name, delay_ms) "
+                        "VALUES (?, ?, ?, ?)",
+                        payload,
+                    )
+                    self._conn.execute(
+                        "DELETE FROM node_delays WHERE at_ms < ?",
+                        (ts - NODE_DELAY_RETENTION_DAYS * 86_400_000,),
+                    )
+                    after = int(self._conn.execute("SELECT COUNT(*) FROM node_delays").fetchone()[0])
+                    return max(0, after - before)
+            except sqlite3.Error as exc:
+                raise StorageError(f"写入节点延迟采样失败：{exc}") from exc
+
+    def node_delay_samples(
+        self,
+        since_ms: int | None = None,
+        until_ms: int | None = None,
+        *,
+        node: str | None = None,
+        group_name: str | None = None,
+        limit: int = 50_000,
+    ) -> list[dict[str, Any]]:
+        """按时间升序返回节点延迟样本。"""
+        size = max(1, min(100_000, int(limit)))
+        clauses: list[str] = []
+        params: list[Any] = []
+        if since_ms is not None:
+            clauses.append("at_ms >= ?")
+            params.append(int(since_ms))
+        if until_ms is not None:
+            clauses.append("at_ms <= ?")
+            params.append(int(until_ms))
+        if node is not None:
+            clauses.append("node = ?")
+            params.append(str(node))
+        if group_name is not None:
+            clauses.append("group_name = ?")
+            params.append(str(group_name))
+        where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
+        sql = (
+            "SELECT at_ms, node, group_name, delay_ms FROM node_delays"
+            + where
+            + " ORDER BY at_ms ASC, id ASC LIMIT ?"
+        )
+        params.append(size)
+        with self.reading() as conn:
+            rows = conn.execute(sql, params).fetchall()
+        return [
+            {
+                "at_ms": int(row["at_ms"]),
+                "node": str(row["node"]),
+                "group_name": str(row["group_name"]),
+                "delay_ms": int(row["delay_ms"]),
+            }
+            for row in rows
+        ]
+
+    def prune_node_delays(self, now_ms: int | None = None) -> int:
+        """清理超过 7 天的节点延迟样本，返回删除条数。"""
+        now = _now_ms() if now_ms is None else int(now_ms)
+        with self._lock:
+            if self._conn is None:
+                raise StorageError("数据库已关闭")
+            try:
+                with self._conn:
+                    cursor = self._conn.execute(
+                        "DELETE FROM node_delays WHERE at_ms < ?",
+                        (now - NODE_DELAY_RETENTION_DAYS * 86_400_000,),
+                    )
+                    return int(cursor.rowcount)
+            except sqlite3.Error as exc:
+                raise StorageError(f"清理节点延迟历史失败：{exc}") from exc
 
     # ------------------------------------------------------------------
     # 提醒记录

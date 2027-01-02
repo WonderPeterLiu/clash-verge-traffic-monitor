@@ -29,7 +29,7 @@ from .config import GUARD_DEFAULTS, GUARD_POLICY_DEFAULTS, MonitorSettings, __ve
 from .guard import GuardError, default_proxy_status
 from .notifications import AlertCenter
 from .profiles import ProfilesError
-from .storage import Storage, StorageError
+from .storage import NODE_DELAY_RETENTION_DAYS, Storage, StorageError
 from .update_check import UpdateChecker
 
 logger = logging.getLogger(__name__)
@@ -191,6 +191,134 @@ def build_proxy_status(storage: Storage, guard: Any | None = None) -> dict[str, 
     return base
 
 
+DELAY_BUCKET_MS = 3_600_000
+
+
+def build_proxy_delays(
+    storage: Storage,
+    settings: MonitorSettings,
+    guard: Any | None = None,
+    now_ms_value: int | None = None,
+) -> dict[str, Any]:
+    """节点延迟面板数据：最近 7 天按小时的聚合历史 + 每节点最新一次采样。"""
+    now = _now_ms() if now_ms_value is None else int(now_ms_value)
+    since = now - NODE_DELAY_RETENTION_DAYS * 86_400_000
+
+    guard_cfg = settings.guard or {}
+    try:
+        threshold = int(guard_cfg.get("latency_threshold_ms", 3000))
+    except (TypeError, ValueError):
+        threshold = 3000
+    try:
+        interval: int | None = int(guard_cfg.get("delay_sample_interval", 300))
+    except (TypeError, ValueError):
+        interval = 300
+    if guard is not None:
+        threshold = int(getattr(guard, "latency_threshold_ms", threshold) or threshold)
+        interval = getattr(guard, "delay_sample_interval", interval)
+
+    stored = storage.get_meta("guard_status")
+    stored = stored if isinstance(stored, dict) else {}
+    group = str(stored.get("selector_group") or "")
+    current = str(stored.get("current_node") or "")
+
+    entries: dict[str, dict[str, Any]] = {}
+    with storage.reading() as conn:
+        stats_rows = conn.execute(
+            "SELECT node, COUNT(*) AS total, "
+            "SUM(CASE WHEN delay_ms > 0 THEN 1 ELSE 0 END) AS ok, "
+            "AVG(CASE WHEN delay_ms > 0 THEN delay_ms END) AS avg_ms, "
+            "MIN(CASE WHEN delay_ms > 0 THEN delay_ms END) AS min_ms, "
+            "MAX(CASE WHEN delay_ms > 0 THEN delay_ms END) AS max_ms "
+            "FROM node_delays WHERE at_ms >= ? GROUP BY node ORDER BY node ASC",
+            (since,),
+        ).fetchall()
+        for row in stats_rows:
+            name = str(row["node"])
+            total = int(row["total"] or 0)
+            ok = int(row["ok"] or 0)
+            avg_value = row["avg_ms"]
+            entries[name] = {
+                "name": name,
+                "group": "",
+                "is_current": bool(current and name == current),
+                "latest_ms": -1,
+                "latest_at": None,
+                "latest_ok": False,
+                "samples": total,
+                "ok_count": ok,
+                "success_rate": round(ok / total, 4) if total else 0.0,
+                "avg_ms": int(round(avg_value)) if avg_value is not None else None,
+                "min_ms": int(row["min_ms"]) if row["min_ms"] is not None else None,
+                "max_ms": int(row["max_ms"]) if row["max_ms"] is not None else None,
+                "history": [],
+            }
+        bucket_rows = conn.execute(
+            "SELECT node, (at_ms / ?) * ? AS bucket, COUNT(*) AS total, "
+            "SUM(CASE WHEN delay_ms > 0 THEN 1 ELSE 0 END) AS ok, "
+            "AVG(CASE WHEN delay_ms > 0 THEN delay_ms END) AS avg_ms, "
+            "MIN(CASE WHEN delay_ms > 0 THEN delay_ms END) AS min_ms, "
+            "MAX(CASE WHEN delay_ms > 0 THEN delay_ms END) AS max_ms "
+            "FROM node_delays WHERE at_ms >= ? "
+            "GROUP BY node, bucket ORDER BY node ASC, bucket ASC",
+            (DELAY_BUCKET_MS, DELAY_BUCKET_MS, since),
+        ).fetchall()
+        for row in bucket_rows:
+            entry = entries.get(str(row["node"]))
+            if entry is None:
+                continue
+            avg_value = row["avg_ms"]
+            entry["history"].append(
+                {
+                    "bucket": int(row["bucket"]),
+                    "count": int(row["total"] or 0),
+                    "ok": int(row["ok"] or 0),
+                    "avg_ms": int(round(avg_value)) if avg_value is not None else None,
+                    "min_ms": int(row["min_ms"]) if row["min_ms"] is not None else None,
+                    "max_ms": int(row["max_ms"]) if row["max_ms"] is not None else None,
+                }
+            )
+        latest_rows = conn.execute(
+            "SELECT d.node, d.group_name, d.at_ms, d.delay_ms FROM node_delays d "
+            "JOIN (SELECT node, MAX(at_ms) AS max_at FROM node_delays WHERE at_ms >= ? GROUP BY node) m "
+            "ON d.node = m.node AND d.at_ms = m.max_at WHERE d.at_ms >= ?",
+            (since, since),
+        ).fetchall()
+        for row in latest_rows:
+            entry = entries.get(str(row["node"]))
+            if entry is None:
+                continue
+            at_ms = int(row["at_ms"])
+            if entry["latest_at"] is None or at_ms >= int(entry["latest_at"]):
+                delay = int(row["delay_ms"])
+                entry["latest_at"] = at_ms
+                entry["latest_ms"] = delay
+                entry["latest_ok"] = 0 < delay <= threshold
+                entry["group"] = str(row["group_name"] or "")
+
+    nodes = sorted(
+        entries.values(),
+        key=lambda item: (
+            0 if item["latest_ok"] else 1,
+            item["latest_ms"] if item["latest_ok"] else 10**9,
+            item["name"],
+        ),
+    )
+    return {
+        "available": guard is not None,
+        "retention_days": NODE_DELAY_RETENTION_DAYS,
+        "since": since,
+        "until": now,
+        "bucket_ms": DELAY_BUCKET_MS,
+        "sample_interval_seconds": interval,
+        "latency_threshold_ms": threshold,
+        "group": group,
+        "current_node": current,
+        "nodes": nodes,
+        "generated_at": now,
+    }
+
+
 class MonitorHTTPServer(ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = True
@@ -296,6 +424,14 @@ class DashboardHandler(BaseHTTPRequestHandler):
             if path == "/api/proxy/status":
                 self._json(200, build_proxy_status(self.server.storage, self.server.guard))
                 return
+            if path == "/api/proxy/delays":
+                self._json(
+                    200,
+                    build_proxy_delays(
+                        self.server.storage, self.server.settings, self.server.guard
+                    ),
+                )
+                return
             if path == "/api/subscriptions":
                 self._json(200, self._subscriptions_status())
                 return
@@ -313,7 +449,12 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 return
             if path == "/api/trend":
                 interval = self._first(params, "interval") or "auto"
-                self._json(200, self.server.analytics.trend(self._filters(params), interval))
+                compare_raw = (self._first(params, "compare") or "").lower()
+                compare = compare_raw in ("1", "true", "yes", "on")
+                self._json(
+                    200,
+                    self.server.analytics.trend(self._filters(params), interval, compare=compare),
+                )
                 return
             if path == "/api/rankings":
                 limit = parse_limit(self._first(params, "limit"), 10, 100)

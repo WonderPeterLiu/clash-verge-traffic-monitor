@@ -315,14 +315,52 @@ class RestoreTests(ProfilesExtBase):
         self.assertEqual(self.controller.start_calls, 1)
         self.assertEqual(result["uid"], "cur1")
 
-    def test_restore_subscription_backup_missing_item(self) -> None:
+    def test_restore_subscription_backup_recovers_deleted_item(self) -> None:
+        svc = self.make_ext_service()
+        other_file = self.profiles_dir / "other.yaml"
+        backup_path = svc._backup(other_file)
+        self.assertTrue(svc.execute("delete", {"uid": "other1", "confirm": True})["ok"])
+        self.assertFalse(other_file.is_file())
+        result = svc.execute("restore", {"backup": backup_path.name, "confirm": True})
+        self.assertTrue(result["ok"], result)
+        self.assertIn("已从备份恢复订阅文件「", result["message"])
+        self.assertIn("找回被删除的订阅条目", result["message"])
+        self.assertEqual(result["uid"], "other1")
+        doc = self.read_doc()
+        uids = [item["uid"] for item in doc["items"]]
+        self.assertIn("other1", uids)
+        self.assertTrue(other_file.is_file())
+        self.assertEqual(doc["current"], "cur1")  # 找回条目不改变当前订阅
+
+    def test_restore_subscription_backup_missing_item_without_profiles_backup(self) -> None:
         svc = self.make_ext_service()
         backup_path = svc._backup(self.profiles_dir / "other.yaml")
         self.assertTrue(svc.execute("delete", {"uid": "other1", "confirm": True})["ok"])
+        backup_dir = self.root / "data" / "profile-backups"
+        for stale in backup_dir.glob("profiles-*.yaml"):
+            stale.unlink()
+        quit_before = self.controller.quit_calls  # delete 已产生 1 次 quit
         result = svc.execute("restore", {"backup": backup_path.name, "confirm": True})
         self.assertFalse(result["ok"])
         self.assertEqual(result["code"], "not_found")
         self.assertIn("已不存在", result["message"])
+        self.assertIn("profiles.yaml 备份", result["message"])
+        self.assertEqual(self.controller.quit_calls, quit_before)  # 预检失败，未再次退出 Clash Verge
+
+    def test_restore_profiles_backup_reports_missing_files(self) -> None:
+        svc = self.make_ext_service()
+        backup_dir = self.root / "data" / "profile-backups"
+        backup_dir.mkdir(parents=True, exist_ok=True)
+        doc = self.read_doc()
+        doc["items"].append({"uid": "gone1", "type": "remote", "name": "已删订阅", "file": "gone.yaml"})
+        (backup_dir / "profiles-1800000000099-3.yaml").write_text(
+            __import__("yaml").safe_dump(doc, allow_unicode=True, sort_keys=False), encoding="utf-8"
+        )
+        result = svc.execute("restore", {"backup": "profiles-1800000000099-3.yaml", "confirm": True})
+        self.assertTrue(result["ok"], result)
+        self.assertIn("已从备份恢复 profiles.yaml", result["message"])
+        self.assertIn("gone.yaml", result["message"])
+        self.assertIn("3 个订阅文件缺失", result["message"])  # fixture 自带 Merge.yaml / missing.yaml 两个缺失
 
     def test_restore_bad_backup_content(self) -> None:
         svc = self.make_ext_service()

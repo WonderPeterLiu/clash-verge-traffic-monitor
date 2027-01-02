@@ -3,7 +3,7 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 [![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-blue.svg)](pyproject.toml)
 [![Platform: macOS / Linux / Windows](https://img.shields.io/badge/Platform-macOS%20%7C%20Linux%20%7C%20Windows-lightgrey.svg)](#环境要求)
-[![Tests: 401 passing](https://img.shields.io/badge/Tests-401%20passing-brightgreen.svg)](#测试)
+[![Tests: 422 passing](https://img.shields.io/badge/Tests-422%20passing-brightgreen.svg)](#测试)
 
 基于 Clash Verge（Mihomo 内核）的本机 VPN 流量监控工具：统计整体流量与经各订阅、代理节点、网站、本地应用/工具的上传 / 下载流量，提供趋势、排行、连接明细与 CSV 导出，并自带一个只监听回环地址的本地看板与 macOS 菜单栏桌面应用（`.app`）。
 
@@ -19,11 +19,12 @@
 - **订阅归属识别**：读取 `profiles.yaml` 与 `profiles/*.yaml`，用节点名反查所属订阅；支持重名节点按「当前订阅 → 策略链分组 → 配置顺序」消歧，内置 `DIRECT` / `REJECT` 等目标归入「直连」「拦截」。
 - **应用识别**：通过 Clash 控制接口把 `find-process-mode` 设为 `always`（仅运行时设置），把可执行路径规范化为应用名（如 `Google Chrome`、`WeChat`、`WorkBuddy`），不保存完整路径与用户名。
 - **本地存储**：SQLite（WAL 模式），连接快照增量写入，记录累计上传 / 下载字节与活跃状态；默认保留 90 天已结束记录。
-- **统计分析**：总览、订阅分布、流量构成、趋势（自定义粒度）、节点 / 订阅 / 网站 / 应用排行、分页明细、条件导出 CSV。
+- **统计分析**：总览、订阅分布、流量构成、趋势（自定义粒度，可带上一等长周期环比）、节点 / 订阅 / 网站 / 应用排行（含平均每连接流量、较上一周期变化与长尾「其他」合计）、分页明细、条件导出 CSV。
 - **本地看板**：单文件 HTML（全部样式与脚本内联，零外部请求），响应式布局、移动端卡片化明细、滚动渐入动画、图表悬停与键盘逐点查看、自动刷新、错误提示与空状态，完整无障碍语义。
 - **macOS 菜单栏应用**：原生 `NSStatusItem` 显示菜单栏模板图标与实时 `↑ / ↓` 速率，左键弹出 440×720 看板浮层，右键菜单或 `⌘O` 打开完整看板窗口；不占 Dock、单实例、关闭窗口继续采集、休眠唤醒自动重连；`packaging/` 提供一键打包脚本，生成 `.app` 与 zip。
 - **代理守护**：每 30 秒检测混合端口监听、系统代理指向（或只读识别 TUN 模式）、经代理联网（HTTP 204）与策略组当前节点，判据与 `clash-plus-monitor` 一致；看板「代理守护」面板、菜单栏右键菜单与 `proxy` 子命令均可查看状态或手动开启代理 / 一键修复节点 / 关闭代理；节点修复同地区优先、冷却 120 秒、每小时最多 3 次；关闭代理需二次确认（必要时触发系统管理员授权）；系统状态探测异常时标记 `degraded` 并暂停自动动作；TUN 开启且内核运行时视为代理已开启，不触发自动拉起，也不会修改 TUN 配置。
 - **自动守护策略（可选）**：`guard.policy` 支持「异常自动开启代理（`auto_ensure`）」与「节点不可用 / 延迟超标自动切换（`auto_fix`）」，异常需稳定持续 `bad_stable_seconds` 秒才触发，自动动作共用冷却与每小时上限（`ensure` 失败不会每周期重试），达到上限时发一次 warn 提醒「需人工介入」；尊重手动关闭标记（持久化到 `meta.guard_manual_stop`，重启后仍不自动重开，手动开启或恢复 `ok` 才清除）；TUN 模式只读识别为已开启，系统状态探测异常时标记 `degraded` 并暂停自动动作；看板守护卡可直接开关（立即生效并写回 `config.json`），动作以 `source=auto` 接入提醒中心。
+- **节点延迟历史**：守护循环按 `guard.delay_sample_interval`（默认 300 秒，`60 ~ 3600`）对策略组候选节点并发测速，结果写入 `node_delays` 表（保留 7 天，随保留策略清理）；`GET /api/proxy/delays` 返回各节点最新延迟与近 7 天按小时聚合的历史，看板「代理守护」卡内可展开延迟面板，每节点显示当前延迟（按健康 / 偏慢 / 超时着色）、7 天 SVG 迷你趋势与最近采样时间。
 - **应用内更新检查**：看板启动时经 `GET /api/update` 查询 GitHub 最新 Release（结果缓存 24 小时，`update_check` 配置可开关与调间隔），发现新版本时页面顶部提示并给出 Release 链接；只提示，不下载、不替换已安装的 `.app`；离线 / 限流 / 解析失败静默不影响使用；CLI 提供 `check-update`。
 - **日报与周报**：`report` 子命令与 `GET /api/report` 按本地自然日 / 自然周（周一起始）生成流量报表——总量、上传 / 下载、连接数、与上一周期环比、订阅用量、应用 / 网站 / 节点 TopN，支持 JSON / Markdown / CSV 导出；看板「流量看板」工具栏提供「下载日报 / 下载周报」。
 - **开机自启**：`launchd install / uninstall / status` 管理用户级 LaunchAgent（登录自启、异常退出自动重启），菜单栏菜单提供「开机自启」勾选项；`doctor` 输出自启状态自检段。
@@ -32,7 +33,7 @@
 - **订阅流量历史与预测**：每次读取或更新订阅时把 `used / total / expire` 快照写入 SQLite（`subscription_snapshots` 表），订阅卡片展示近 30 天消耗曲线（SVG 迷你折线图）、近 7 天日均消耗与「预计可用 N 天」；余量低于阈值时进度条与徽章标红（「余量不足」），临近到期显示「即将到期」。
 - **提醒与系统通知**：订阅余量不足、即将到期、代理状态正常↔异常、自动 / 手动操作结果与订阅更新失败会写入 `notifications` 表并（可选）通过 macOS 通知中心弹出提醒，带冷却去重（跨重启生效）；监控面板新增「提醒」卡展示最近提醒，菜单栏在存在未读警告时显示 `⚠` 并在悬停提示中显示最新标题；阈值与开关在 `config.json` 的 `alerts` 块配置。
 - **订阅自动更新调度**：后台线程按 `subscriptions.auto_update_check_interval` 周期巡检，对 `allow_auto_update=true` 且已到 `update_interval` 的远程订阅自动执行更新；仅在 Clash Verge 未运行时写盘（GUI 运行期间跳过，避免与其内存副本互相覆盖），失败自动重试一次，再次失败才提醒并退避 30 分钟；复用订阅操作写锁，与手动操作互斥。
-- **备份与恢复**：看板「订阅管理」视图底部列出 `<数据目录>/profile-backups/` 中的 `profiles.yaml` 与订阅文件备份（目标、类型、时间、大小），支持一键恢复（两段式确认）；恢复前再次备份当前配置，沿用「退出 Clash Verge → 原子写回 → 重启 GUI」流程，并校验备份内容是否为目标类型。
+- **备份与恢复**：看板「订阅管理」视图底部列出 `<数据目录>/profile-backups/` 中的 `profiles.yaml` 与订阅文件备份（目标、类型、时间、大小），支持一键恢复（两段式确认）；恢复前再次备份当前配置，沿用「退出 Clash Verge → 原子写回 → 重启 GUI」流程，并校验备份内容是否为目标类型。恢复订阅文件备份时若对应订阅条目已被删除，会自动从 `profiles.yaml` 备份（新 → 旧）中找回该条目并加回当前 `profiles.yaml`；找不到条目时明确报错且不退出 Clash Verge。恢复 `profiles.yaml` 备份时，若其中有订阅引用的文件已缺失，会在结果中列出提示。
 - **健壮性**：采集失败不污染已有数据并自动重连；单条异常连接跳过不影响整批；控制接口 / 存储 / 参数错误都有明确提示；统计接口只读，仅三个写接口（`POST /api/proxy/action`、`POST /api/subscriptions/action`、`POST /api/guard/policy`，均带 CSRF token 与同源校验）+ CSP 安全响应头。
 
 ---
@@ -152,9 +153,10 @@ xattr -dr com.apple.quarantine "/Applications/Clash 流量监控.app"
 
 - 数据目录与 CLI 相同（macOS：`~/Library/Application Support/clash-verge-traffic-monitor/`）：
   - `traffic.db`：连接与统计元数据；
-  - `app.lock`：单实例锁（`flock`，记录持有者 PID）；
+  - `app.lock`：菜单栏应用单实例锁（`flock`，记录持有者 PID）；
+  - `collector.lock`：采集器单实例锁（`app` / `run` / `collect` 共用，同一数据目录只允许一个采集实例）；
   - `app.log`：打包应用的运行日志（启动、Clash 连接、看板页面加载、退出与错误摘要；单文件 1 MB，保留 2 个轮转备份）。
-- 菜单栏应用与 `run` / `collect` 不要同时运行，避免两个采集器写同一份统计元数据。
+- 同一数据目录的采集实例互斥由 `collector.lock` 保证：第二个采集进程会打印持有者 PID 并退出，不会出现两个采集器写同一份统计元数据。
 
 ### 重新打包
 
@@ -362,6 +364,7 @@ clash-traffic-monitor proxy switch 日本02 [--group 宝妈云]
 | `selector_group` | 字符串 | 空（自动） | 指定策略组；留空时自动选择节点数最多的非内置 `Selector` 组 |
 | `app_path` | 字符串 | 空（自动） | Clash Verge 应用路径；留空时按候选路径与 `/Applications` 自动查找 |
 | `mixed_port` | 整数 | `0`（自动） | 覆盖混合端口（`0 ~ 65535`）；`0` 表示优先取控制接口 `/configs` 的 `mixed-port`，其次配置文件，最后 `7897` |
+| `delay_sample_interval` | 整数 | `300` | 节点延迟历史采样间隔秒数（`60 ~ 3600`）；采样结果写入 `node_delays` 表供看板延迟面板展示，失败仅记录不影响守护 |
 
 `guard.policy` 字段（自动守护策略，均可省略，默认全开）：
 
@@ -466,7 +469,7 @@ Clash Verge (Mihomo)                 clash-traffic-monitor                      
 4. **增量存储**：`storage.py` 按连接 `id` UPSERT：字节数取历史最大值（只增不减），`started_at` 取最早值；本快照中消失的活跃连接被标记为已结束（`ended_at = last_seen_at`）。
 5. **应用识别**：采集器启动时及每 15 秒检查 `/configs` 的 `find-process-mode`，不是 `always` 就通过 `PATCH /configs` 临时开启（不修改你的配置文件；切换配置或重启 Clash 后会自动重设）。
 6. **统计与展示**：`analytics.py` 统一所有统计口径，`web.py` 暴露只读 JSON / CSV 接口，`static/index.html` 每 5 秒（可关闭）自动刷新。
-7. **菜单栏应用**：`app` 在同一进程内启动采集线程、看板线程与 `NSApplication` 主循环（`menubar.py`）；采集器每轮按全库累计字节增量计算实时上传 / 下载速率并写入 `meta`，经 `/api/status` 的 `rates` 暴露给菜单栏与浮层状态；单实例锁（`instance.py`，数据目录 `app.lock`）保证重复启动只会唤起已有实例。
+7. **菜单栏应用**：`app` 在同一进程内启动采集线程、看板线程与 `NSApplication` 主循环（`menubar.py`）；采集器每轮按全库累计字节增量计算实时上传 / 下载速率并写入 `meta`，经 `/api/status` 的 `rates` 暴露给菜单栏与浮层状态；单实例锁（`instance.py`，数据目录 `app.lock`）保证重复启动只会唤起已有实例，`app` / `run` / `collect` 另共用 `collector.lock`，同一数据目录同时只允许一个采集实例。
 8. **代理守护**：`guard.py` 的 `ProxyGuard` 在 `run` / `app` 中每 30 秒采样一次：控制接口 `/configs` 读取混合端口与 `tun.enable` → 端口是否监听 → `networksetup` 读取系统代理是否指向 `127.0.0.1:<端口>` → 经该端口访问测试地址是否 HTTP 204 → `/proxies` 取当前策略组与节点；TUN 开启且内核运行时视为 `proxy_active=true`；系统状态探测异常时快照 `degraded=true`、`level=unknown`，自动策略暂停；结果写入 `meta.guard_status` 并由 `/api/proxy/status` 暴露。同步执行器 `execute()` 与后台执行器 `start_action()` 执行 `ensure / fix / stop`（`system_control.py` 负责进程退出与重启、系统代理开关、联网探测；`stop` 在 TUN 生效时拒绝并提示在 Clash Verge 中关闭 TUN），每次动作写入 `guard_events`；`proxy` 子命令、看板面板与菜单栏菜单共用同一执行器。手动关闭标记持久化在 `meta.guard_manual_stop`（跨重启生效，手动开启或状态恢复 `ok` 时清除）。每轮采样后执行一次策略巡检 `policy_tick()`：`guard.policy` 允许时，「代理未开启」稳定持续后自动 `ensure`、「节点不可用 / 延迟超标」稳定持续后自动 `fix`（均以 `source=auto` 记录并接入提醒），带防抖、共用冷却与每小时上限，达到上限时发一次 warn 提醒；策略可由看板开关经 `POST /api/guard/policy` 热更新并写回 `config.json`。
 9. **订阅管理**：`profiles.py` 的 `ProfilesService` 读取 `profiles.yaml` / `profiles/*.yaml` 生成脱敏快照（`GET /api/subscriptions`）；`start_action()` 校验参数后由后台线程执行 `add / update / activate / delete`：新订阅与更新均先下载解析校验再进入写盘流程，写盘时按需退出 Clash Verge GUI → 备份 → 原子写 → 重新启动 GUI，结果与错误码记录在 `last_action`，由看板 1.5 秒轮询展示。
 
@@ -523,13 +526,14 @@ Clash Verge (Mihomo)                 clash-traffic-monitor                      
 | `GET /api/status` | — | 采集器心跳、Clash 连接、应用识别、存储统计与实时速率 `rates{upload_bps, download_bps}` |
 | `GET /api/options` | — | 筛选项：订阅 / 节点 / 网站 / 应用及各总流量 |
 | `GET /api/overview` | 筛选参数 | 总览、分类占比、订阅分布 |
-| `GET /api/trend` | 筛选参数 + `interval=auto\|5m\|30m\|1h\|6h\|1d` | 趋势时间桶（含补零）与峰值 |
-| `GET /api/rankings` | 筛选参数 + `limit=1..100` | 节点 / 订阅 / 网站 / 应用排行 |
+| `GET /api/trend` | 筛选参数 + `interval=auto\|5m\|30m\|1h\|6h\|1d` + `compare=1` | 趋势时间桶（含补零）与峰值；`compare=1` 时附带上一等长周期总量与环比 `compare{since,until,totals,delta_bytes,delta_ratio}` |
+| `GET /api/rankings` | 筛选参数 + `limit=1..100` | 节点 / 订阅 / 网站 / 应用排行（含 `avg_bytes`、`prev_total`、`delta_ratio` 与长尾 `others` 合计） |
 | `GET /api/details` | 筛选参数 + `page`、`page_size=1..200`、`sort=time\|upload\|download\|total`、`order=asc\|desc` | 分页连接明细 |
 | `GET /api/export.csv` | 筛选参数 + `sort`、`order` | 导出 CSV（UTF-8 带 BOM，`Content-Disposition: attachment`） |
 | `GET /api/report` | `kind=day\|week`、`date=YYYY-MM-DD`、`top=1..20`、`format=json\|md\|csv` | 日报 / 周报：自然日或自然周（周一起始，按本地时区）汇总、环比与 TopN；`md` / `csv` 作为附件下载 |
 | `GET /api/update` | — | 应用内更新检查：返回当前版本、最新 Release、是否有更新与 Release 链接（24 小时缓存，失败静默） |
 | `GET /api/proxy/status` | — | 代理守护状态快照（含自动守护策略 `policy`，见下） |
+| `GET /api/proxy/delays` | — | 节点延迟面板数据：策略组内各节点最新延迟、近 7 天按小时聚合历史（均值 / 最低 / 最高）、成功率与最近采样时间 |
 | `POST /api/proxy/action` | — | 手动代理操作（写接口，见下） |
 | `POST /api/guard/policy` | — | 更新自动守护策略（写接口）：请求体为 `guard.policy` 字段的子集，立即热生效并写回 `config.json`，返回 `200 {"policy": {...}}`；未知字段 / 非法值返回 `400`（`code: "bad_params"`），守护未运行返回 `503` |
 | `GET /api/subscriptions` | — | Clash Verge 订阅状态快照：当前订阅、各订阅元数据 / 流量 / 预测、备份列表、提醒阈值与自动更新状态（见下） |
@@ -817,7 +821,7 @@ clash-verge-traffic-monitor/
 ├── CHANGELOG.md                  # 更新日志
 ├── pyproject.toml
 ├── .github/workflows/
-│   ├── tests.yml                 # CI：macOS 上运行全部单元测试
+│   ├── tests.yml                 # CI：macOS 上以 Python 3.12 / 3.13 矩阵运行全部单元测试
 │   └── release.yml               # 打 tag / 手动触发：自动打包 .app/.zip/.dmg 并发布 Release
 ├── docs/
 │   └── DESIGN.md                 # 详细设计：模块、数据表、接口契约、算法、打包与口径
@@ -846,7 +850,7 @@ clash-verge-traffic-monitor/
 │   ├── profiles.py               # 订阅管理：profiles.yaml 快照、add / update / activate / delete / restore、预测、自动更新调度、备份与原子写
 │   ├── notifications.py          # 提醒判定与冷却、持久化、macOS 系统通知、菜单栏摘要
 │   ├── system_control.py         # macOS 系统层：进程退出 / 启动、系统代理开关读取与关闭、端口 / 联网探测
-│   ├── instance.py               # 单实例锁（app.lock）与 SIGUSR1 唤起
+│   ├── instance.py               # 单实例锁（app.lock / collector.lock）与 SIGUSR1 唤起
 │   ├── menubar.py                # macOS 菜单栏应用（NSStatusItem + NSPopover + WKWebView + 代理菜单）
 │   └── static/
 │       ├── index.html            # 单文件本地看板（内联 CSS / JS，无外部依赖）
@@ -896,8 +900,8 @@ clash-verge-traffic-monitor/
 - 消耗预测基于本程序记录的快照：样本跨度不足 1 小时或仅有一个快照时只展示曲线不给日均 / 可用天数；快照随 `retention_days` 清理，长期预测窗口为近 7 天、展示窗口为近 30 天；预测为线性折算，不反映套餐重置规则或未来用量突变。
 - 提醒中的系统通知仅在 macOS 上通过 `osascript` 发送（非 macOS 只记录到看板 / 接口）；提示音与横幅样式由系统「通知中心」设置决定。
 - 自动更新仅在 Clash Verge 未运行时写盘，GUI 运行期间跳过；调度线程在 `run` / `serve` / `app` 模式启动，进程退出即停止，不常驻后台服务；更新失败重试一次，再次失败后退避 30 分钟。
-- `restore` 仅接受本程序生成的备份文件名（`profile-backups/<stem>-<毫秒>-<序号>.yaml`）并校验内容；订阅备份按文件名 stem 匹配当前 `profiles.yaml` 中仍存在的订阅条目，已删除的订阅无法仅凭备份恢复条目。
-- 单实例锁仅约束 `app` 自身，`run` / `collect` 不参与加锁，请勿与菜单栏应用同时启动多个采集器。
+- `restore` 仅接受本程序生成的备份文件名（`profile-backups/<stem>-<毫秒>-<序号>.yaml`）并校验内容；订阅备份按文件名 stem 匹配当前 `profiles.yaml` 中仍存在的订阅条目，条目已被删除时自动从 `profiles.yaml` 备份（新 → 旧）中找回并加回当前配置；任何备份中都不存在该条目时报 `not_found`（此时不会退出 Clash Verge），可改用 `profiles.yaml` 备份整体恢复。
+- 同一数据目录的采集实例由 `collector.lock` 互斥：`app` / `run` / `collect` 启动时先取锁，已有实例运行时打印持有者 PID 并以非零码退出（`app` 的窗口唤起仍由 `app.lock` 负责）。
 - 通过 `open --args` 启动 `.app` 时参数不会传入本应用；需要 `--hidden` / `--window` 时直接执行包内可执行文件。
 - 代理守护的 TUN 识别为只读：仅读取控制接口 `/configs` 的 `tun.enable`，不会开启或关闭 TUN；TUN 生效时点「关闭代理」会提示先在 Clash Verge 中关闭 TUN 模式。仍未实现空闲自动关闭与定时守护。
 - 手动关闭标记持久化在本机数据库：关闭代理后重启监控 / 电脑仍保持「手动关闭」状态，自动守护不会重开，直到手动点击「开启代理」或代理被外部恢复为正常（`ok`）才清除。

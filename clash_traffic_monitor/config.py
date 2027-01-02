@@ -39,7 +39,7 @@ CONFIG_FILE_KEYS = {
     "update_check",
 }
 
-# 代理守护（手动/只读监测）默认设置；可通过 config.json 的 guard 块覆盖。
+# 代理守护默认设置；可通过 config.json 的 guard 块覆盖。
 GUARD_DEFAULTS: dict[str, Any] = {
     "enabled": True,
     "interval": 30.0,
@@ -50,6 +50,7 @@ GUARD_DEFAULTS: dict[str, Any] = {
     "selector_group": "",
     "app_path": "",
     "mixed_port": 0,
+    "delay_sample_interval": 300,
 }
 
 # 代理守护自动策略默认设置；可通过 config.json 的 guard.policy 块覆盖。
@@ -399,13 +400,14 @@ def _validate_guard_config(raw: Any, config_path: Path) -> dict[str, Any]:
             if not 5 <= float(value) <= 600:
                 raise ConfigError(f"配置项 guard.interval 必须在 5 到 600 秒之间：{config_path}")
             result[key] = float(value)
-        elif key in ("latency_threshold_ms", "probe_timeout_ms", "mixed_port"):
+        elif key in ("latency_threshold_ms", "probe_timeout_ms", "mixed_port", "delay_sample_interval"):
             if isinstance(value, bool) or not isinstance(value, int):
                 raise ConfigError(f"配置项 guard.{key} 必须是整数：{config_path}")
             limits = {
                 "latency_threshold_ms": (100, 60000),
                 "probe_timeout_ms": (500, 30000),
                 "mixed_port": (0, 65535),
+                "delay_sample_interval": (60, 3600),
             }[key]
             if not limits[0] <= value <= limits[1]:
                 raise ConfigError(

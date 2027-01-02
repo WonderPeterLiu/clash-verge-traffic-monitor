@@ -498,6 +498,7 @@ class GuardSettingsTests(unittest.TestCase):
                 "selector_group": "",
                 "app_path": "",
                 "mixed_port": 0,
+                "delay_sample_interval": 300,
                 "policy": {
                     "auto_ensure": True,
                     "auto_fix": True,
@@ -546,6 +547,7 @@ class GuardSettingsTests(unittest.TestCase):
                         "selector_group": " 宝妈云 ",
                         "app_path": " /Applications/Clash Verge.app ",
                         "mixed_port": 7890,
+                        "delay_sample_interval": 600,
                         "test_url": "http://cp.cloudflare.com/generate_204",
                     },
                 }
@@ -562,6 +564,7 @@ class GuardSettingsTests(unittest.TestCase):
         self.assertEqual(guard["selector_group"], "宝妈云")
         self.assertEqual(guard["app_path"], "/Applications/Clash Verge.app")
         self.assertEqual(guard["mixed_port"], 7890)
+        self.assertEqual(guard["delay_sample_interval"], 600)
         self.assertEqual(guard["test_url"], "http://cp.cloudflare.com/generate_204")
 
     def test_partial_guard_block_keeps_other_defaults(self) -> None:
@@ -576,6 +579,7 @@ class GuardSettingsTests(unittest.TestCase):
         self.assertTrue(guard["online_probe"])
         self.assertEqual(guard["latency_threshold_ms"], 3000)
         self.assertEqual(guard["mixed_port"], 0)
+        self.assertEqual(guard["delay_sample_interval"], 300)
 
     def test_partial_policy_keeps_defaults_and_autostart(self) -> None:
         data_dir = self.dir / "data"

@@ -11,6 +11,7 @@ import unittest
 import urllib.error
 import urllib.request
 from pathlib import Path
+from types import SimpleNamespace
 
 from clash_traffic_monitor.analytics import Analytics
 from clash_traffic_monitor.config import MonitorSettings
@@ -19,6 +20,7 @@ from clash_traffic_monitor.storage import Storage
 from clash_traffic_monitor.web import (
     STATIC_INDEX,
     WebServerError,
+    build_proxy_delays,
     build_status,
     create_server,
     dashboard_url,
@@ -297,6 +299,11 @@ class DataApiTests(WebTestBase):
         # 两条种子记录可能跨越整点落在同一或相邻小时桶，峰值取各桶最大值
         self.assertEqual(data["peak"]["total"], max(p["total"] for p in data["points"]))
         self.assertGreaterEqual(data["peak"]["total"], 4000)
+        self.assertIsNone(data["compare"])
+        _, _, compared = self.get_json("/api/trend?range=24h&interval=1h&compare=1")
+        self.assertEqual(compared["compare"]["totals"]["total"], 0)
+        self.assertEqual(compared["compare"]["delta_bytes"], 4030)
+        self.assertIsNone(compared["compare"]["delta_ratio"])
         _, _, bad = self.get_json("/api/trend?range=24h&interval=2m")
         self.assertEqual(bad, {"error": "不支持的时间粒度：2m"})
 
@@ -305,6 +312,11 @@ class DataApiTests(WebTestBase):
         self.assertEqual(status, 200)
         self.assertEqual(len(data["nodes"]), 1)
         self.assertEqual(data["nodes"][0]["key"], "日本02")
+        self.assertEqual(data["nodes"][0]["avg_bytes"], 4000)
+        self.assertEqual(data["nodes"][0]["prev_total"], 0)
+        self.assertIsNone(data["nodes"][0]["delta_ratio"])
+        self.assertEqual(data["others"]["nodes"]["count"], 1)
+        self.assertEqual(data["others"]["nodes"]["total"], 30)
         self.assertEqual(data["totals"]["total"], 4030)
         status, _, data = self.get_json("/api/rankings?range=24h&limit=500")
         self.assertEqual(status, 400)
@@ -360,6 +372,93 @@ class DataApiTests(WebTestBase):
             self.assertEqual(status, 400, msg=path)
             self.assertIn("application/json", headers.get("Content-Type", ""))
             self.assertIn("error", json.loads(body.decode("utf-8")))
+
+
+class DelaysApiTests(WebTestBase):
+    def test_proxy_delays_endpoint(self) -> None:
+        now = int(time.time() * 1000)
+        self.storage.add_node_delays(
+            [("日本03", "宝妈云", 80), ("日本02", "宝妈云", 150), ("香港01", "宝妈云", -1)],
+            at_ms=now - 2 * 3_600_000,
+        )
+        self.storage.add_node_delays(
+            [("日本03", "宝妈云", 120), ("日本02", "宝妈云", 200)],
+            at_ms=now - 60_000,
+        )
+        status, _, data = self.get_json("/api/proxy/delays")
+        self.assertEqual(status, 200)
+        self.assertEqual(data["retention_days"], 7)
+        self.assertEqual(data["bucket_ms"], 3_600_000)
+        self.assertEqual(data["latency_threshold_ms"], 3000)
+        self.assertEqual(data["sample_interval_seconds"], 300)
+        self.assertFalse(data["available"])
+        self.assertEqual(data["group"], "")
+        self.assertEqual([n["name"] for n in data["nodes"]], ["日本03", "日本02", "香港01"])
+        by_name = {n["name"]: n for n in data["nodes"]}
+        jp3 = by_name["日本03"]
+        self.assertEqual((jp3["latest_ms"], jp3["latest_at"]), (120, now - 60_000))
+        self.assertTrue(jp3["latest_ok"])
+        self.assertEqual((jp3["samples"], jp3["ok_count"], jp3["success_rate"]), (2, 2, 1.0))
+        self.assertEqual((jp3["avg_ms"], jp3["min_ms"], jp3["max_ms"]), (100, 80, 120))
+        self.assertEqual(len(jp3["history"]), 2)
+        self.assertEqual(sum(h["count"] for h in jp3["history"]), 2)
+        self.assertEqual(jp3["group"], "宝妈云")
+        hk = by_name["香港01"]
+        self.assertEqual(hk["latest_ms"], -1)
+        self.assertFalse(hk["latest_ok"])
+        self.assertEqual((hk["samples"], hk["ok_count"], hk["success_rate"]), (1, 0, 0.0))
+        self.assertIsNone(hk["avg_ms"])
+        self.assertIsNone(hk["min_ms"])
+
+    def test_build_proxy_delays_filters_old_samples_and_uses_guard(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            storage = Storage(Path(tmp) / "delays.db")
+            try:
+                settings = MonitorSettings(
+                    data_dir=Path(tmp),
+                    db_path=Path(tmp) / "delays.db",
+                    guard={"latency_threshold_ms": 600, "delay_sample_interval": 60},
+                )
+                now = 1_800_000_000_000
+                storage.add_node_delays(
+                    [("健康", "组A", 50), ("慢", "组A", 900), ("超时", "组A", -1)],
+                    at_ms=now - 1000,
+                )
+                storage.set_meta(
+                    "guard_status", {"selector_group": "组A", "current_node": "健康"}, now_ms=now
+                )
+                with storage.reading() as db:
+                    db.execute(
+                        "INSERT INTO node_delays (at_ms, node, group_name, delay_ms) VALUES (?, ?, ?, ?)",
+                        (now - 8 * 86_400_000, "旧节点", "组A", 30),
+                    )
+                    db.commit()
+                data = build_proxy_delays(storage, settings, None, now_ms_value=now)
+                self.assertEqual([n["name"] for n in data["nodes"]], ["健康", "慢", "超时"])
+                self.assertNotIn("旧节点", [n["name"] for n in data["nodes"]])
+                self.assertFalse(data["available"])
+                self.assertEqual(data["latency_threshold_ms"], 600)
+                self.assertEqual(data["sample_interval_seconds"], 60)
+                self.assertEqual(data["group"], "组A")
+                self.assertEqual(data["current_node"], "健康")
+                by_name = {n["name"]: n for n in data["nodes"]}
+                self.assertEqual(by_name["健康"]["group"], "组A")
+                self.assertTrue(by_name["健康"]["is_current"])
+                self.assertTrue(by_name["健康"]["latest_ok"])
+                self.assertFalse(by_name["慢"]["is_current"])
+                self.assertEqual(by_name["慢"]["latest_ms"], 900)
+                self.assertFalse(by_name["慢"]["latest_ok"])  # 900 > 600 阈值
+
+                fake_guard = SimpleNamespace(latency_threshold_ms=500, delay_sample_interval=120)
+                data2 = build_proxy_delays(storage, settings, fake_guard, now_ms_value=now)
+                self.assertTrue(data2["available"])
+                self.assertEqual(data2["latency_threshold_ms"], 500)
+                self.assertEqual(data2["sample_interval_seconds"], 120)
+                by_name2 = {n["name"]: n for n in data2["nodes"]}
+                self.assertTrue(by_name2["健康"]["latest_ok"])
+                self.assertFalse(by_name2["慢"]["latest_ok"])
+            finally:
+                storage.close()
 
 
 class ReportAndUpdateEndpointTests(WebTestBase):

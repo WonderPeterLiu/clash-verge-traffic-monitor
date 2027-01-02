@@ -4,6 +4,13 @@
 
 ### 新增
 
+- **节点延迟面板与 7 天历史**：`guard` 配置新增 `delay_sample_interval`（默认 300 秒，`60 ~ 3600`），守护循环按间隔对策略组候选节点并发测速并写入新表 `node_delays`（`SCHEMA_VERSION` 升至 2，旧库自动迁移；样本保留 7 天，随保留策略清理）；新增 `GET /api/proxy/delays`（各节点最新延迟、近 7 天按小时聚合的均值 / 最低 / 最高、成功率与最近采样时间，守护未运行时也可读取历史），看板「代理守护」卡新增可展开延迟面板：每节点一行，显示按健康 / 偏慢 / 超时着色的当前延迟、7 天 SVG 迷你趋势与最近采样时间。
+- **趋势周期环比**：`Analytics.trend` 新增 `compare` 参数，`GET /api/trend?compare=1` 附带上一等长周期区间与总量 `compare{since,until,totals,delta_bytes,delta_ratio}`（上一周期无数据时 `delta_ratio=null`），看板趋势卡展示「较上一周期」变化。
+- **排行深化**：`GET /api/rankings` 各维度条目新增 `avg_bytes`（平均每条连接流量）、`prev_total` 与 `delta_ratio`（与上一等长周期同维度总量比较），并新增 `others`（超出显示条数的长尾名目合计：条数、总量与占比），看板排行列表同步展示均值、环比与「其他」行。
+- **采集器单实例保护**：新增 `collector.lock`（`instance.py` 提供 `COLLECTOR_LOCK_NAME`），`collect` / `run` / `app` 启动时先取锁，已有采集实例运行时打印持有者 PID 并以非零码退出（`app` 同时保留 `app.lock` 的窗口唤起语义；锁随进程退出释放）。
+- **CI 矩阵**：`tests.yml` 改为 `macos-latest` + Python `3.12` / `3.13` 矩阵（`fail-fast: false`），两个版本并行跑全量单测。
+- **restore 已删除订阅语义**：恢复订阅文件备份时若对应条目已从 `profiles.yaml` 删除，自动从 `profile-backups/` 的 `profiles.yaml` 备份（新 → 旧）中按文件名找回该条目、加回当前配置后一并恢复订阅文件（不改变当前订阅）；找不到条目时报 `not_found` 并提示改用 profiles 备份整体恢复，且此时不再退出 Clash Verge；恢复 `profiles.yaml` 备份时若存在引用缺失文件的条目，结果中列出缺失文件提示。
+- **P1 批次测试**：新增 `node_delays` 存储与迁移测试、守护延迟采样测试、`/api/proxy/delays` / 趋势环比 / 排行深化接口测试、采集器单实例锁测试（`test_instance.py` 扩展至 10 例）与订阅恢复找回条目 / 缺失文件提示测试（`test_profiles_ext.py` 扩展至 36 例）；全部单元测试共 422 例。
 - **日报 / 周报**：`Analytics.report(kind, anchor, top_n)` 按本地时区生成自然日 / 自然周（周一起始）流量报表——总量与上传 / 下载 / 连接数、与上一等长周期的环比、订阅用量、应用 / 网站 / 节点 TopN；`GET /api/report`（`format=json|md|csv`，md/csv 作为附件下载）、CLI `report --period day|week --date --top --format -o`，看板「流量看板」工具栏新增「下载日报 / 下载周报」。
 - **应用内更新检查**：新增 `update_check.py`（`UpdateChecker`，查询 GitHub 最新 Release、版本比较、结果缓存到 `meta.update_check_cache`，失败静默），配置新增 `update_check` 块（`enabled`、`check_interval_hours`，默认 24 小时）；`GET /api/update` 与 CLI `check-update`，看板发现新版本时顶部提示并跳转 Release（不下载、不替换 `.app`）。
 - **代理守护增强**：`/configs` 的 `tun.enable` 只读识别（TUN 生效且内核运行时视为 `proxy_active`，不触发自动 ensure，`stop` 返回 `tun_active` 并提示在 Clash Verge 中关闭 TUN）；系统状态探测异常时标记 `degraded`、`level=unknown` 并暂停自动动作；手动关闭标记持久化到 `meta.guard_manual_stop`（跨重启生效，手动开启或恢复 `ok` 才清除）；自动动作达到每小时上限时发一次 warn 提醒「自动守护已达每小时上限」（同一小时去重，恢复后重置）。

@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import contextlib
+import io
 import os
 import signal
 import subprocess
@@ -8,8 +10,12 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
+from clash_traffic_monitor import cli
+from clash_traffic_monitor.config import MonitorSettings
 from clash_traffic_monitor.instance import SingleInstanceLock, notify_show_request
+from clash_traffic_monitor.storage import StorageError
 
 
 class SingleInstanceLockTests(unittest.TestCase):
@@ -93,6 +99,86 @@ class NotifyShowRequestTests(unittest.TestCase):
 
     def test_nonexistent_pid_returns_false(self) -> None:
         self.assertFalse(notify_show_request(2_000_000_000))
+
+
+class CollectorLockTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+        self.settings = MonitorSettings(
+            data_dir=self.root, db_path=self.root / "traffic.db", clash_dir=self.root
+        )
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def test_collector_lock_shared_and_message_includes_pid(self) -> None:
+        lock, message = cli._acquire_collector_lock(self.settings)
+        self.assertIsNotNone(lock)
+        self.assertEqual(message, "")
+        try:
+            self.assertTrue((self.root / "collector.lock").is_file())
+            second, msg = cli._acquire_collector_lock(self.settings)
+            self.assertIsNone(second)
+            self.assertIn("采集器已在运行", msg)
+            self.assertIn(f"pid {os.getpid()}", msg)
+        finally:
+            lock.release()
+        third, _ = cli._acquire_collector_lock(self.settings)
+        self.assertIsNotNone(third)
+        third.release()
+
+    def test_collect_blocked_when_collector_lock_held(self) -> None:
+        holder = SingleInstanceLock(self.root, name="collector.lock")
+        self.assertTrue(holder.acquire())
+        try:
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                code = cli.cmd_collect(self.settings)
+            self.assertEqual(code, 1)
+            self.assertIn("采集器已在运行", out.getvalue())
+            self.assertFalse(self.settings.db_path.exists())
+        finally:
+            holder.release()
+
+    def test_collect_releases_lock_on_exit(self) -> None:
+        class FakeCollector:
+            def __init__(self, settings, storage) -> None:  # noqa: ARG002
+                pass
+
+            def run(self, stop_event) -> None:  # noqa: ARG002
+                raise KeyboardInterrupt
+
+        out = io.StringIO()
+        with mock.patch.object(cli, "Collector", FakeCollector):
+            with contextlib.redirect_stdout(out):
+                code = cli.cmd_collect(self.settings)
+        self.assertEqual(code, 0)
+        self.assertTrue(self.settings.db_path.exists())
+        lock = SingleInstanceLock(self.root, name="collector.lock")
+        self.assertTrue(lock.acquire())
+        lock.release()
+
+    def test_run_blocked_when_collector_lock_held(self) -> None:
+        holder = SingleInstanceLock(self.root, name="collector.lock")
+        self.assertTrue(holder.acquire())
+        try:
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                code = cli.cmd_run(self.settings, open_browser=False)
+            self.assertEqual(code, 1)
+            self.assertIn("采集器已在运行", out.getvalue())
+            self.assertFalse(self.settings.db_path.exists())
+        finally:
+            holder.release()
+
+    def test_run_releases_lock_when_setup_fails(self) -> None:
+        self.settings.db_path.mkdir(parents=True)
+        with self.assertRaises(StorageError):
+            cli.cmd_run(self.settings, open_browser=False)
+        lock = SingleInstanceLock(self.root, name="collector.lock")
+        self.assertTrue(lock.acquire())
+        lock.release()
 
 
 if __name__ == "__main__":

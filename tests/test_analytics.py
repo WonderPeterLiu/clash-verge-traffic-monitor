@@ -237,6 +237,45 @@ class RankingsTests(AnalyticsTestBase):
         self.assertEqual(sum(x["total"] for x in full["nodes"]), 3585)
         self.assertEqual(sum(x["total"] for x in full["subscriptions"]), 3585)
 
+    def test_rankings_deepen_metrics_compare_and_others(self) -> None:
+        rk = self.analytics.rankings(self.day_window(), limit=2)
+        nodes = {n["key"]: n for n in rk["nodes"]}
+        self.assertEqual(nodes["日本03"]["avg_bytes"], 3000)
+        self.assertEqual(nodes["日本02"]["avg_bytes"], 550)
+        # 上一周期（12-28）仅有 c5：日本02（900）
+        self.assertEqual(nodes["日本03"]["prev_total"], 0)
+        self.assertEqual(nodes["日本03"]["delta_bytes"], 3000)
+        self.assertIsNone(nodes["日本03"]["delta_ratio"])
+        self.assertEqual(nodes["日本02"]["prev_total"], 900)
+        self.assertEqual(nodes["日本02"]["delta_bytes"], -350)
+        self.assertEqual(nodes["日本02"]["delta_ratio"], round(-350 / 900, 4))
+        subs = {s["key"]: s for s in rk["subscriptions"]}
+        self.assertEqual(subs["宝妈云"]["avg_bytes"], 1775)  # 3550 / 2 条连接
+        self.assertEqual(subs["宝妈云"]["delta_ratio"], round((3550 - 900) / 900, 4))
+        self.assertEqual(subs["直连"]["prev_total"], 0)
+        self.assertIsNone(subs["直连"]["delta_ratio"])
+        # 长尾聚合：超出 limit 的条目
+        self.assertEqual(
+            rk["others"]["nodes"],
+            {"count": 2, "connections": 2, "upload": 15, "download": 20, "total": 35, "share": round(35 / 3585, 6)},
+        )
+        self.assertEqual(rk["others"]["subscriptions"]["count"], 1)
+        self.assertEqual(rk["others"]["subscriptions"]["total"], 5)
+        self.assertEqual(rk["others"]["apps"]["count"], 2)
+        self.assertEqual(rk["others"]["sites"]["count"], 2)
+        full = self.analytics.rankings(self.day_window(), limit=100)
+        for dim in ("subscriptions", "nodes", "sites", "apps"):
+            self.assertEqual(full["others"][dim]["count"], 0)
+            self.assertEqual(full["others"][dim]["total"], 0)
+        # “全部”范围没有上一等长周期，比较字段为 None
+        all_rk = self.analytics.rankings(
+            Filters(since_ms=None, until_ms=ep(2026, 12, 31, 0, 0), range_key="all"), limit=2
+        )
+        self.assertIsNone(all_rk["nodes"][0]["prev_total"])
+        self.assertIsNone(all_rk["nodes"][0]["delta_bytes"])
+        self.assertIsNone(all_rk["nodes"][0]["delta_ratio"])
+        self.assertEqual(all_rk["others"]["nodes"]["count"], 2)
+
     def test_limit_validation(self) -> None:
         for bad in (0, 101, -1):
             with self.assertRaises(AnalyticsError):
@@ -296,6 +335,60 @@ class TrendTests(AnalyticsTestBase):
                 self.assertIsNone(tr["peak"])
             finally:
                 storage.close()
+
+    def test_trend_compare_previous_period(self) -> None:
+        # 2026-12-29 当日总流量 3585；上一周期 12-28 含 c5（900）
+        f = self.day_window()
+        tr = self.analytics.trend(f, "1h", compare=True)
+        cmp = tr["compare"]
+        self.assertEqual(cmp["start_ms"], ep(2026, 12, 28, 0, 0))
+        self.assertEqual(cmp["end_ms"], ep(2026, 12, 29, 0, 0))
+        self.assertEqual(
+            cmp["totals"],
+            {"upload": 300, "download": 600, "total": 900, "connections": 1},
+        )
+        self.assertEqual(cmp["delta_bytes"], 3585 - 900)
+        self.assertEqual(cmp["delta_ratio"], round((3585 - 900) / 900, 4))
+        # 未开启 compare 时 compare 为 None
+        self.assertIsNone(self.analytics.trend(f, "1h")["compare"])
+
+        # 沿用维度筛选：仅「宝妈云」当前 3550，上一周期仍为 900
+        f_sub = Filters(
+            since_ms=ep(2026, 12, 29, 0, 0),
+            until_ms=ep(2026, 12, 30, 0, 0),
+            subscription="宝妈云",
+            range_key="custom",
+        )
+        cmp_sub = self.analytics.trend(f_sub, "1h", compare=True)["compare"]
+        self.assertEqual(cmp_sub["totals"]["total"], 900)
+        self.assertEqual(cmp_sub["delta_bytes"], 3550 - 900)
+
+    def test_trend_compare_without_previous_data(self) -> None:
+        # 12-20 仅 Safari 一条（15 B），上一周期 12-19 无数据
+        f = Filters(
+            since_ms=ep(2026, 12, 20, 0, 0),
+            until_ms=ep(2026, 12, 21, 0, 0),
+            app="Safari",
+            range_key="custom",
+        )
+        cmp = self.analytics.trend(f, "1h", compare=True)["compare"]
+        self.assertEqual(
+            cmp["totals"],
+            {"upload": 0, "download": 0, "total": 0, "connections": 0},
+        )
+        self.assertEqual(cmp["delta_bytes"], 15)
+        self.assertIsNone(cmp["delta_ratio"])
+
+        # “all”范围同样计算上一等长周期（早于最早记录，必为空）
+        f_all = Filters(since_ms=None, until_ms=ep(2026, 12, 31, 0, 0), range_key="all")
+        tr_all = self.analytics.trend(f_all, "auto", compare=True)
+        self.assertEqual(tr_all["compare"]["totals"]["total"], 0)
+        self.assertEqual(tr_all["compare"]["delta_bytes"], 4500)
+        self.assertIsNone(tr_all["compare"]["delta_ratio"])
+        self.assertEqual(tr_all["compare"]["end_ms"], tr_all["since"])
+        self.assertEqual(
+            tr_all["compare"]["start_ms"], tr_all["since"] - (ep(2026, 12, 31, 0, 0) - tr_all["since"])
+        )
 
     def test_invalid_interval(self) -> None:
         with self.assertRaises(AnalyticsError):

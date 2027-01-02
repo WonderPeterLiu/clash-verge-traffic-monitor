@@ -1,9 +1,12 @@
-"""单实例锁与唤起已有实例：macOS 菜单栏应用使用。"""
+"""单实例锁与唤起已有实例：采集器 / 菜单栏应用使用。"""
 from __future__ import annotations
 
 import os
 import signal
 from pathlib import Path
+
+APP_LOCK_NAME = "app.lock"
+COLLECTOR_LOCK_NAME = "collector.lock"
 
 try:  # POSIX
     import fcntl
@@ -19,7 +22,7 @@ except ImportError:  # POSIX
 class SingleInstanceLock:
     """基于数据目录锁文件的单实例锁；进程退出时由操作系统自动释放。"""
 
-    def __init__(self, data_dir: str | Path, name: str = "app.lock"):
+    def __init__(self, data_dir: str | Path, name: str = APP_LOCK_NAME):
         self.path = Path(data_dir).expanduser() / name
         self._fd: int | None = None
 

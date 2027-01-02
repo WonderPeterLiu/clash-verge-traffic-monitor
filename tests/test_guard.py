@@ -274,6 +274,15 @@ class GuardConstructionTests(GuardTestBase):
         self.assertEqual(guard.test_url, "http://example.test/204")
         self.assertIs(guard.controller, controller)
 
+    def test_delay_sample_interval_option(self) -> None:
+        guard, _, _ = self.make_guard()
+        self.assertEqual(guard.delay_sample_interval, 300)
+        guard, _, _ = self.make_guard(guard_cfg={"delay_sample_interval": 600})
+        self.assertEqual(guard.delay_sample_interval, 600)
+        # 超出 60..3600 回退为默认值 300
+        guard, _, _ = self.make_guard(guard_cfg={"delay_sample_interval": 10})
+        self.assertEqual(guard.delay_sample_interval, 300)
+
     def test_unsupported_platform(self) -> None:
         settings = MonitorSettings(data_dir=self.tmp, db_path=self.db_path)
         with mock.patch.object(MacSystemController, "is_supported", return_value=False):
@@ -403,6 +412,77 @@ class SampleTests(GuardTestBase):
         guard, _, _ = self.make_guard(client=client)
         guard.selector_group = ""
         self.assertEqual(guard.sample()["selector_group"], "宝妈云")
+
+
+class DelaySamplingTests(GuardTestBase):
+    def test_sample_delays_records_candidates_and_summary(self) -> None:
+        client = FakeClient(
+            delays={"日本03": 80, "日本01": 3200, "日本02": 120},
+            nodes=["自动选择", "故障转移", "DIRECT", "日本03", "日本01", "日本02", "香港01", "美国01"],
+        )
+        guard, _, _ = self.make_guard(client=client)
+        summary = guard.sample_delays()
+        self.assertEqual(summary["group"], "宝妈云")
+        self.assertEqual(summary["checked_at"], int(self.wall * 1000))
+        by_name = {n["name"]: n for n in summary["nodes"]}
+        self.assertEqual(set(by_name), {"日本03", "日本01", "日本02", "香港01", "美国01"})
+        self.assertTrue(by_name["日本03"]["ok"])
+        self.assertEqual(by_name["日本03"]["delay_ms"], 80)
+        # 超过阈值仍记录真实延迟，仅 ok 标记为 False
+        self.assertFalse(by_name["日本01"]["ok"])
+        self.assertEqual(by_name["日本01"]["delay_ms"], 3200)
+        self.assertTrue(by_name["日本02"]["ok"])
+        self.assertEqual((by_name["香港01"]["delay_ms"], by_name["香港01"]["ok"]), (-1, False))
+        self.assertFalse(by_name["美国01"]["ok"])
+        rows = self.storage.node_delay_samples()
+        self.assertEqual(len(rows), 5)
+        self.assertEqual({r["node"] for r in rows}, set(by_name))
+        self.assertTrue(all(r["group_name"] == "宝妈云" for r in rows))
+        self.assertTrue(all(r["at_ms"] == int(self.wall * 1000) for r in rows))
+        stored = {r["node"]: r["delay_ms"] for r in rows}
+        self.assertEqual((stored["日本03"], stored["日本01"], stored["香港01"]), (80, 3200, -1))
+        # 不修改节点选择
+        self.assertEqual(client.selected, [])
+
+    def test_sample_delays_normalizes_negative_delay(self) -> None:
+        client = FakeClient(delays={"日本03": -5})
+        guard, _, _ = self.make_guard(client=client)
+        summary = guard.sample_delays()
+        by_name = {n["name"]: n for n in summary["nodes"]}
+        self.assertEqual(by_name["日本03"]["delay_ms"], -1)
+        self.assertFalse(by_name["日本03"]["ok"])
+        self.assertEqual(self.storage.node_delay_samples(node="日本03")[0]["delay_ms"], -1)
+
+    def test_sample_delays_unavailable_returns_none(self) -> None:
+        guard, _, _ = self.make_guard(client=FakeClient(api_down=True))
+        self.assertIsNone(guard.sample_delays())
+        self.assertEqual(self.storage.node_delay_samples(), [])
+
+        guard, _, _ = self.make_guard(guard_cfg={"selector_group": "不存在的组"})
+        self.assertIsNone(guard.sample_delays())
+        self.assertEqual(self.storage.node_delay_samples(), [])
+
+    def test_maybe_sample_delays_throttled_by_interval(self) -> None:
+        client = FakeClient(delays={"日本03": 80, "日本02": 120})
+        guard, _, _ = self.make_guard(client=client, guard_cfg={"delay_sample_interval": 60})
+        guard._maybe_sample_delays()
+        self.assertEqual(len(self.storage.node_delay_samples()), 5)
+        # 未到间隔不重复采样
+        guard._maybe_sample_delays()
+        self.assertEqual(len(self.storage.node_delay_samples()), 5)
+        # 到达间隔后再次采样
+        self.mono += 60
+        self.wall += 60
+        guard._maybe_sample_delays()
+        rows = self.storage.node_delay_samples()
+        self.assertEqual(len(rows), 10)
+        self.assertEqual(max(r["at_ms"] for r in rows), int(self.wall * 1000))
+        # 间隔为 0 表示关闭自动采样
+        guard.delay_sample_interval = 0
+        self.mono += 600
+        self.wall += 600
+        guard._maybe_sample_delays()
+        self.assertEqual(len(self.storage.node_delay_samples()), 10)
 
 
 class EnsureActionTests(GuardTestBase):

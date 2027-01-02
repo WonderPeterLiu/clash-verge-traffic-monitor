@@ -1011,6 +1011,46 @@ class ProfilesService:
                 return item, str(item.get("uid") or stem)
         return None
 
+    def _recover_deleted_item(self, doc: dict[str, Any], stem: str) -> dict[str, Any] | None:
+        """在 profiles.yaml 备份（新 → 旧）中查找文件名匹配的被删订阅条目。"""
+        backup_dir = self.backups_dir
+        for backup in self.list_backups():
+            if backup.get("kind") != "profiles":
+                continue
+            try:
+                text = (backup_dir / backup["name"]).read_text(encoding="utf-8")
+                data = yaml.safe_load(text)
+            except (OSError, yaml.YAMLError):
+                continue
+            if not isinstance(data, dict):
+                continue
+            for item in data.get("items") or []:
+                if not isinstance(item, dict):
+                    continue
+                file_name = item.get("file")
+                if not isinstance(file_name, str) or not file_name.strip():
+                    continue
+                if Path(file_name).stem != stem:
+                    continue
+                if str(item.get("type") or "").strip().lower() not in _PROFILE_TYPES:
+                    continue
+                return item
+        return None
+
+    def _missing_profile_files(self, doc: dict[str, Any]) -> list[str]:
+        """返回 profiles 文档中引用了但文件已不存在的订阅文件名。"""
+        missing: list[str] = []
+        for item in doc.get("items") or []:
+            if not isinstance(item, dict):
+                continue
+            file_name = item.get("file")
+            if not isinstance(file_name, str) or not file_name.strip():
+                continue
+            path = self._safe_profile_path(file_name)
+            if path is not None and not path.is_file():
+                missing.append(file_name)
+        return missing
+
     def _apply_change(self, mutate: Callable[[], tuple[str, str | None, str | None]]) -> tuple[str, str | None, str | None]:
         """退出 Clash Verge（若运行）→ 执行 mutate → 重新启动 Clash Verge 让修改生效。"""
         was_running = self._gui_running()
@@ -1301,6 +1341,21 @@ class ProfilesService:
             raise ProfilesError("备份文件不是有效的订阅配置", "bad_backup")
         stamp = backup_path.name
 
+        if kind == "subscription":
+            # 条目已被删除时，先确认能否从 profiles.yaml 备份中找回，避免无谓地退出 Clash Verge。
+            match0 = _BACKUP_FILE_RE.match(backup_path.name)
+            stem0 = match0.group("stem") if match0 else backup_path.stem
+            doc0 = self._read_doc()
+            if (
+                self._find_item_by_file_stem(doc0, stem0) is None
+                and self._recover_deleted_item(doc0, stem0) is None
+            ):
+                raise ProfilesError(
+                    "备份对应的订阅已不存在，且未在任何 profiles.yaml 备份中找到该订阅条目，无法恢复其文件；"
+                    "可改用 profiles.yaml 备份整体恢复",
+                    "not_found",
+                )
+
         def mutate() -> tuple[str, str | None, str | None]:
             doc = self._read_doc()
             profiles_path = self.profiles_path
@@ -1308,12 +1363,30 @@ class ProfilesService:
             if kind == "profiles":
                 self._backup(profiles_path)
                 self._atomic_write_text(profiles_path, text)
-                return "已从备份恢复 profiles.yaml", None, "profiles.yaml（" + stamp + "）"
+                message = "已从备份恢复 profiles.yaml"
+                missing = self._missing_profile_files(data)
+                if missing:
+                    shown = "、".join(missing[:3]) + ("等" if len(missing) > 3 else "")
+                    message += f"（注意：{len(missing)} 个订阅文件缺失：{shown}，可用对应的订阅文件备份恢复）"
+                return message, None, "profiles.yaml（" + stamp + "）"
             match = _BACKUP_FILE_RE.match(backup_path.name)
             stem = match.group("stem") if match else backup_path.stem
             found = self._find_item_by_file_stem(doc, stem)
+            recovered = ""
             if found is None:
-                raise ProfilesError("备份对应的订阅已不存在（可能已被删除），无法恢复其文件", "not_found")
+                item = self._recover_deleted_item(doc, stem)
+                if item is None:
+                    raise ProfilesError(
+                        "备份对应的订阅已不存在，且未在任何 profiles.yaml 备份中找到该订阅条目，无法恢复其文件",
+                        "not_found",
+                    )
+                uid = str(item.get("uid") or "")
+                if self._find_item(doc, uid) is not None:
+                    item = dict(item)
+                    item["uid"] = self._new_uid(doc)
+                doc.setdefault("items", []).append(item)
+                found = (item, str(item.get("uid")))
+                recovered = "，并已从 profiles.yaml 备份找回被删除的订阅条目"
             item, uid = found
             name0 = _display_name(item.get("name"), str(item.get("file") or uid))
             file_path = self._safe_profile_path(item.get("file")) or (
@@ -1323,7 +1396,9 @@ class ProfilesService:
             if file_path.is_file():
                 self._backup(file_path)
             self._atomic_write_text(file_path, text)
-            return f"已从备份恢复订阅文件「{name0}」", uid, name0
+            if recovered:
+                self._atomic_write_yaml(profiles_path, doc)
+            return f"已从备份恢复订阅文件「{name0}」{recovered}", uid, name0
 
         message, out_uid, out_name = self._apply_change(mutate)
         return message, out_uid, out_name

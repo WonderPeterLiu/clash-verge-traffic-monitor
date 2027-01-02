@@ -170,6 +170,27 @@ class MenubarEntryTests(unittest.TestCase):
         self.assertIn("应用已在运行", out.getvalue())
         self.assertIn("菜单栏", out.getvalue())
 
+    @unittest.skipUnless(sys.platform == "darwin", "macOS only")
+    def test_app_blocked_when_collector_lock_held_by_other_instance(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            settings = MonitorSettings(data_dir=root, db_path=root / "traffic.db", clash_dir=None)
+            collector_lock = SingleInstanceLock(root, name="collector.lock")
+            self.assertTrue(collector_lock.acquire())
+            try:
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out):
+                    code = cmd_app(settings, hidden=True)
+                self.assertEqual(code, 1)
+                self.assertIn("采集器已在运行", out.getvalue())
+                self.assertFalse((root / "traffic.db").exists())
+                # 启动失败时 app.lock 已释放，不会阻塞下一次启动
+                app_lock = SingleInstanceLock(root)
+                self.assertTrue(app_lock.acquire())
+                app_lock.release()
+            finally:
+                collector_lock.release()
+
     def test_app_subcommand_rejected_on_non_macos(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

@@ -175,6 +175,19 @@ def _share(part: int, total: int) -> float:
     return round(part / total, 6) if total > 0 else 0.0
 
 
+def _replace_window(filters: Filters, since_ms: int | None, until_ms: int) -> Filters:
+    return Filters(
+        since_ms=since_ms,
+        until_ms=until_ms,
+        subscription=filters.subscription,
+        node=filters.node,
+        site=filters.site,
+        app=filters.app,
+        search=filters.search,
+        range_key=filters.range_key,
+    )
+
+
 def _iso_local(ms: int | None, tz: tzinfo) -> str:
     if ms is None:
         return ""
@@ -431,6 +444,13 @@ class Analytics:
         if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1 or limit > 100:
             raise AnalyticsError("排行条数必须在 1 到 100 之间")
         where, params = self._where(filters)
+        prev_available = filters.since_ms is not None and filters.until_ms > filters.since_ms
+        prev: dict[str, dict[Any, int]] = {}
+        if prev_available:
+            span = filters.until_ms - filters.since_ms
+            prev_where, prev_params = self._where(
+                _replace_window(filters, filters.since_ms - span, filters.since_ms)
+            )
         with self.storage.reading() as conn:
             totals_row = conn.execute(
                 f"SELECT COUNT(*) AS connections, COALESCE(SUM(upload_bytes), 0) AS upload, "
@@ -443,25 +463,76 @@ class Analytics:
             nodes = self._group(conn, where, params, "proxy_node", "subscription", "proxy_node, subscription")
             sites = self._group(conn, where, params, "site")
             apps = self._group(conn, where, params, "app")
+            if prev_available:
+                prev_subs = self._group(conn, prev_where, prev_params, "subscription")
+                prev_nodes = self._group(
+                    conn, prev_where, prev_params, "proxy_node", "subscription", "proxy_node, subscription"
+                )
+                prev_sites = self._group(conn, prev_where, prev_params, "site")
+                prev_apps = self._group(conn, prev_where, prev_params, "app")
+                prev = {
+                    "subscriptions": {row["key"]: int(row["total"]) for row in prev_subs},
+                    "nodes": {
+                        (row["key"], row.get("subscription")): int(row["total"]) for row in prev_nodes
+                    },
+                    "sites": {row["key"]: int(row["total"]) for row in prev_sites},
+                    "apps": {row["key"]: int(row["total"]) for row in prev_apps},
+                }
 
         total = int(totals_row["total"])
 
-        def finish(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        def finish(
+            rows: list[dict[str, Any]], dim: str
+        ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+            prev_map = prev.get(dim) if prev_available else None
             result = []
             for item in rows[:limit]:
-                result.append(
-                    {
-                        "key": item["key"],
-                        "subscription": item.get("subscription"),
-                        "connections": int(item["connections"]),
-                        "active": int(item["active"]),
-                        "upload": int(item["upload"]),
-                        "download": int(item["download"]),
-                        "total": int(item["total"]),
-                        "share": _share(int(item["total"]), total),
-                    }
-                )
-            return result
+                item_total = int(item["total"])
+                connections = int(item["connections"])
+                entry: dict[str, Any] = {
+                    "key": item["key"],
+                    "subscription": item.get("subscription"),
+                    "connections": connections,
+                    "active": int(item["active"]),
+                    "upload": int(item["upload"]),
+                    "download": int(item["download"]),
+                    "total": item_total,
+                    "share": _share(item_total, total),
+                    "avg_bytes": int(round(item_total / connections)) if connections > 0 else 0,
+                    "prev_total": None,
+                    "delta_bytes": None,
+                    "delta_ratio": None,
+                }
+                if prev_map is not None:
+                    lookup: Any = (
+                        (item["key"], item.get("subscription")) if dim == "nodes" else item["key"]
+                    )
+                    prev_total = int(prev_map.get(lookup, 0))
+                    delta_bytes = item_total - prev_total
+                    entry["prev_total"] = prev_total
+                    entry["delta_bytes"] = delta_bytes
+                    entry["delta_ratio"] = (
+                        None if prev_total <= 0 else round(delta_bytes / prev_total, 4)
+                    )
+                result.append(entry)
+            rest = rows[limit:]
+            others_upload = sum(int(r["upload"]) for r in rest)
+            others_download = sum(int(r["download"]) for r in rest)
+            others_total = others_upload + others_download
+            others = {
+                "count": len(rest),
+                "connections": sum(int(r["connections"]) for r in rest),
+                "upload": others_upload,
+                "download": others_download,
+                "total": others_total,
+                "share": _share(others_total, total),
+            }
+            return result, others
+
+        sub_items, sub_others = finish(subs, "subscriptions")
+        node_items, node_others = finish(nodes, "nodes")
+        site_items, site_others = finish(sites, "sites")
+        app_items, app_others = finish(apps, "apps")
 
         return {
             "totals": {
@@ -470,17 +541,41 @@ class Analytics:
                 "download": int(totals_row["download"]),
                 "total": total,
             },
-            "subscriptions": finish(subs),
-            "nodes": finish(nodes),
-            "sites": finish(sites),
-            "apps": finish(apps),
+            "subscriptions": sub_items,
+            "nodes": node_items,
+            "sites": site_items,
+            "apps": app_items,
+            "others": {
+                "subscriptions": sub_others,
+                "nodes": node_others,
+                "sites": site_others,
+                "apps": app_others,
+            },
         }
 
     # ------------------------------------------------------------------
     # 趋势
     # ------------------------------------------------------------------
 
-    def trend(self, filters: Filters, interval: str = "auto") -> dict[str, Any]:
+    def _window_totals(self, filters: Filters, since_ms: int | None, until_ms: int) -> dict[str, int]:
+        """统计指定时间窗口内（沿用维度筛选）的上传/下载/总量与连接数。"""
+        where, params = self._where(_replace_window(filters, since_ms, until_ms))
+        with self.storage.reading() as conn:
+            row = conn.execute(
+                f"SELECT COUNT(*) AS connections, COALESCE(SUM(upload_bytes), 0) AS upload, "
+                f"COALESCE(SUM(download_bytes), 0) AS download, "
+                f"COALESCE(SUM(upload_bytes), 0) + COALESCE(SUM(download_bytes), 0) AS total "
+                f"FROM connections WHERE {where}",
+                params,
+            ).fetchone()
+        return {
+            "upload": int(row["upload"]),
+            "download": int(row["download"]),
+            "total": int(row["total"]),
+            "connections": int(row["connections"]),
+        }
+
+    def trend(self, filters: Filters, interval: str = "auto", compare: bool = False) -> dict[str, Any]:
         interval = (interval or "auto").lower()
         if interval not in VALID_INTERVALS:
             raise AnalyticsError(f"不支持的时间粒度：{interval}")
@@ -489,16 +584,7 @@ class Analytics:
         actual_since = filters.since_ms
         if actual_since is None:
             # “全部”范围从筛选后最早一条记录开始补零，保证趋势总和与总览一致。
-            unbounded = Filters(
-                since_ms=None,
-                until_ms=filters.until_ms,
-                subscription=filters.subscription,
-                node=filters.node,
-                site=filters.site,
-                app=filters.app,
-                search=filters.search,
-                range_key=filters.range_key,
-            )
+            unbounded = _replace_window(filters, None, filters.until_ms)
             where0, params0 = self._where(unbounded)
             with self.storage.reading() as conn:
                 first = conn.execute(
@@ -512,11 +598,31 @@ class Analytics:
                     "until": filters.until_ms,
                     "points": [],
                     "peak": None,
+                    "compare": None,
                 }
             actual_since = int(first["earliest"])
 
         span = max(0, filters.until_ms - actual_since)
         chosen = _auto_interval(span) if interval == "auto" else interval
+
+        compare_data: dict[str, Any] | None = None
+        if compare:
+            prev_since = actual_since - span
+            current_totals = self._window_totals(filters, actual_since, filters.until_ms)
+            previous_totals = self._window_totals(filters, prev_since, actual_since)
+            delta_bytes = current_totals["total"] - previous_totals["total"]
+            delta_ratio = (
+                None
+                if previous_totals["total"] <= 0
+                else round(delta_bytes / previous_totals["total"], 4)
+            )
+            compare_data = {
+                "start_ms": prev_since,
+                "end_ms": actual_since,
+                "totals": previous_totals,
+                "delta_bytes": delta_bytes,
+                "delta_ratio": delta_ratio,
+            }
 
         with self.storage.reading() as conn:
             rows = conn.execute(
@@ -551,6 +657,7 @@ class Analytics:
             "until": filters.until_ms,
             "points": points,
             "peak": peak_point,
+            "compare": compare_data,
         }
 
     # ------------------------------------------------------------------

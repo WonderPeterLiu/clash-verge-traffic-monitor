@@ -211,7 +211,15 @@ CREATE TABLE notifications (
     message    TEXT NOT NULL,
     dedupe_key TEXT NOT NULL DEFAULT ''
 );
--- 索引：(uid, at_ms) / notifications(at_ms) / notifications(dedupe_key, at_ms)
+CREATE TABLE node_delays (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    at_ms      INTEGER NOT NULL,
+    node       TEXT NOT NULL,
+    group_name TEXT NOT NULL DEFAULT '',
+    delay_ms   INTEGER NOT NULL CHECK (delay_ms >= -1),  -- -1 表示超时 / 失败
+    UNIQUE (at_ms, node, group_name)
+);
+-- 索引：(uid, at_ms) / notifications(at_ms) / notifications(dedupe_key, at_ms) / node_delays(at_ms) / node_delays(node, at_ms)
 ```
 
 **快照同步 `sync_snapshot(observed, now_ms)`（单事务）**
@@ -227,7 +235,9 @@ CREATE TABLE notifications (
 
 代理守护接口：`add_guard_event(kind, ok, code, message, detail=None, now_ms=None) -> int`、`recent_guard_events(limit=10)`（新 → 旧，返回 `{id, at_ms, kind, ok, code, message, detail}`）、`prune()` 同时清理早于保留期的 `guard_events`。
 
-订阅快照与提醒接口：`add_subscription_snapshots(rows: [(uid, used, total, expire)], at_ms=None) -> int`（`INSERT OR IGNORE`，同 `(uid, at_ms)` 去重，返回实际新增条数）、`subscription_snapshots(since_ms=None, uid=None, limit=5000)`（按 `at_ms ASC, id ASC`，返回 `{uid, at_ms, used, total, expire}`）；`add_notification(kind, level, title, message, dedupe_key="", at_ms=None) -> dict`（非法 `level` 降级为 `info`）、`recent_notifications(limit=20)`（新 → 旧，不返回 `dedupe_key`）、`last_notification_at(dedupe_key) -> int | None`（`MAX(at_ms)`，用于跨重启冷却）。`prune()` 一并删除早于保留期的 `subscription_snapshots` 与 `notifications`，并保证 `notifications` 最多保留最近 500 条。`SCHEMA_VERSION` 仍为 1，三张新表均以 `CREATE TABLE IF NOT EXISTS` 幂等创建。
+订阅快照与提醒接口：`add_subscription_snapshots(rows: [(uid, used, total, expire)], at_ms=None) -> int`（`INSERT OR IGNORE`，同 `(uid, at_ms)` 去重，返回实际新增条数）、`subscription_snapshots(since_ms=None, uid=None, limit=5000)`（按 `at_ms ASC, id ASC`，返回 `{uid, at_ms, used, total, expire}`）；`add_notification(kind, level, title, message, dedupe_key="", at_ms=None) -> dict`（非法 `level` 降级为 `info`）、`recent_notifications(limit=20)`（新 → 旧，不返回 `dedupe_key`）、`last_notification_at(dedupe_key) -> int | None`（`MAX(at_ms)`，用于跨重启冷却）。`prune()` 一并删除早于保留期的 `subscription_snapshots` 与 `notifications`，并保证 `notifications` 最多保留最近 500 条。`SCHEMA_VERSION` 为 2：`node_delays` 表同样以 `CREATE TABLE IF NOT EXISTS` 幂等创建，`_migrate` 把旧库（`schema_version < 2`）的版本号升级为 2。
+
+节点延迟接口：`add_node_delays(rows: [(node, group_name, delay_ms)], at_ms=None) -> int`（`INSERT OR IGNORE`，同 `(at_ms, node, group_name)` 去重，`delay_ms` 下限 `-1`，同事务清理超过 7 天的旧样本，返回实际新增条数）、`node_delay_samples(since_ms=None, until_ms=None, *, node=None, group_name=None, limit=50000)`（按 `at_ms ASC, id ASC`，返回 `{at_ms, node, group_name, delay_ms}`）、`prune_node_delays(now_ms=None) -> int`；`NODE_DELAY_RETENTION_DAYS = 7`，`prune()` 一并清理。
 
 ### 3.7 `analytics.py` — 统计口径实现
 
@@ -318,7 +328,8 @@ CREATE TABLE notifications (
 
 ### 3.10 `instance.py` — 单实例锁与唤起
 
-- `SingleInstanceLock(data_dir, name="app.lock")`：以 `O_RDWR | O_CREAT`（权限 `0600`）打开 `<数据目录>/app.lock`，POSIX 使用 `fcntl.flock(LOCK_EX | LOCK_NB)`，Windows 使用 `msvcrt.locking(LK_NBLCK)`；获取成功后截断并写入当前 PID。进程退出（包括异常退出）时由内核自动释放 `flock`，不会残留死锁。
+- `SingleInstanceLock(data_dir, name=APP_LOCK_NAME)`：以 `O_RDWR | O_CREAT`（权限 `0600`）打开 `<数据目录>/<name>`，POSIX 使用 `fcntl.flock(LOCK_EX | LOCK_NB)`，Windows 使用 `msvcrt.locking(LK_NBLCK)`；获取成功后截断并写入当前 PID。进程退出（包括异常退出）时由内核自动释放 `flock`，不会残留死锁。
+- `APP_LOCK_NAME = "app.lock"` 仅约束 `app`（窗口唤起语义）；`COLLECTOR_LOCK_NAME = "collector.lock"` 由 `collect` / `run` / `app` 共同持有（`cli._acquire_collector_lock`），保证同一数据目录同时只有一个采集实例；第二个采集进程打印持有者 PID 提示后以非零码退出。
 - `holder_pid()`：读取锁文件中的数字 PID（仅用于向已有实例发送唤起信号，不作为加锁依据）。
 - `notify_show_request(pid)`：向持锁进程发送 `SIGUSR1`（非 POSIX 平台返回 `False`）；`cmd_app` 在加锁失败时调用它并打印「应用已在运行，已请求显示看板。」后返回 0。
 
@@ -538,7 +549,7 @@ Clash 流量监控.app/
 - 已知约束：
   - 通过 `open --args` 启动时参数不会传入应用，需要 `--hidden` / `--window` 时直接运行 `Contents/MacOS/clash-traffic-monitor-app`；
   - 预构建包为 arm64、ad-hoc 签名、未公证；Intel 机器需重新打包；
-  - `app.lock` 仅约束 `app` 命令，`run` / `collect` 不参与加锁。
+  - `app.lock` 仅约束 `app` 命令（窗口唤起）；采集实例互斥由 `app` / `run` / `collect` 共同持有的 `collector.lock` 保证。
 
 **自动发布 `.github/workflows/release.yml`**
 
@@ -744,7 +755,7 @@ cmd_app
 | 渲染层 XSS | 前端全部动态文本转义；CSP 禁止外部脚本与图片；`base-uri 'none'`、`frame-ancestors 'none'` |
 | 导出文件 | 公式注入前缀转义；仅用户主动下载时生成 |
 | 应用运行日志 `app.log` | 仅记录采集器 / 守护启停、采样摘要（代理状态、当前节点与策略组名）、web 页面加载、动作结果与错误摘要；不记录 `secret`、访问域名、进程路径或连接明细 |
-| 单实例锁 `app.lock` | 仅保存持锁进程 PID，权限 `0600` |
+| 单实例锁 `app.lock` / `collector.lock` | 仅保存持锁进程 PID，权限 `0600` |
 | 打包应用网络面 | 看板绑定随机回环端口；ATS 仅放开本地网络（`NSAllowsLocalNetworking`），不放开任意外部 HTTP |
 
 ---
