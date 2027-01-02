@@ -279,5 +279,47 @@ class EnsureAliveTests(KernelTestBase):
         self.assertEqual(recovered[0]["level"], "info")
 
 
+class CliLifecycleTests(unittest.TestCase):
+    """CLI 托管内核启动/退出联动 helper（_managed_kernel_startup/_shutdown）。"""
+
+    class _Kernel:
+        def __init__(self) -> None:
+            self.start_calls = 0
+            self.stop_calls = 0
+            self._running = False
+
+        def is_running(self) -> bool:
+            return self._running
+
+        def start(self) -> None:
+            self.start_calls += 1
+            self._running = True
+
+        def stop(self, *, timeout=None) -> bool:
+            self.stop_calls += 1
+            self._running = False
+            return True
+
+        def managed_port(self):
+            return None  # 跳过系统代理清理分支，避免测试触达 networksetup
+
+    def test_startup_and_shutdown(self) -> None:
+        from types import SimpleNamespace
+
+        from clash_traffic_monitor import cli
+
+        kernel = self._Kernel()
+        guard = SimpleNamespace(kernel=kernel)
+        cli._managed_kernel_startup(guard)
+        self.assertEqual(kernel.start_calls, 1)
+        cli._managed_kernel_startup(guard)  # 已运行时不重复启动
+        self.assertEqual(kernel.start_calls, 1)
+        cli._managed_kernel_startup(None)  # guard 为 None 时不崩溃
+        cli._managed_kernel_shutdown(guard)
+        self.assertEqual(kernel.stop_calls, 1)
+        cli._managed_kernel_shutdown(None)
+        cli._managed_kernel_shutdown(SimpleNamespace(kernel=None))
+
+
 if __name__ == "__main__":
     unittest.main()

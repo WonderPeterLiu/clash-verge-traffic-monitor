@@ -29,7 +29,7 @@ from .config import (
 )
 from .config_gen import read_kernel_info
 from .guard import GuardError, ProxyGuard
-from .kernel import KernelManager
+from .kernel import KernelError, KernelManager
 from .instance import (
     APP_LOCK_NAME,
     COLLECTOR_LOCK_NAME,
@@ -231,6 +231,39 @@ def _create_guard(settings: MonitorSettings, storage: Storage, alerts: Any | Non
         return None
 
 
+def _managed_kernel_startup(guard: ProxyGuard | None) -> None:
+    """managed 模式：随 run/app 启动托管内核（失败仅提示，不阻断看板启动）。"""
+    if guard is None or guard.kernel is None or guard.kernel.is_running():
+        return
+    try:
+        guard.kernel.start()
+        print(f"托管内核已启动（mixed-port {guard.kernel.managed_port()}）。", flush=True)
+    except KernelError as exc:
+        print(f"托管内核启动失败：{exc}", flush=True)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("托管内核启动异常：%s", exc)
+
+
+def _managed_kernel_shutdown(guard: ProxyGuard | None) -> None:
+    """managed 模式退出联动：先停内核，再清除指向其端口的系统代理（幂等）。"""
+    if guard is None or guard.kernel is None:
+        return
+    port = guard.kernel.managed_port()
+    try:
+        guard.kernel.stop()
+    except Exception:  # noqa: BLE001
+        logger.debug("停止托管内核失败", exc_info=True)
+    if port:
+        try:
+            ok, message = MacSystemController().disable_system_proxy(port)
+            if ok:
+                print(f"已清除指向托管端口的系统代理（{port}）。", flush=True)
+            else:
+                logger.warning("清除系统代理失败：%s", message)
+        except Exception:  # noqa: BLE001
+            logger.debug("清除系统代理失败", exc_info=True)
+
+
 def _create_profiles(
     settings: MonitorSettings, storage: Storage | None = None, alerts: Any | None = None
 ) -> ProfilesService | None:
@@ -326,6 +359,7 @@ def cmd_run(settings: MonitorSettings, *, open_browser: bool) -> int:
                 target=_guard_thread, args=(guard, stop_event), name="guard", daemon=True
             )
             guard_thread.start()
+        _managed_kernel_startup(guard)
         if profiles is not None:
             profiles.start_scheduler(stop_event)
         url = dashboard_url(settings)
@@ -357,6 +391,7 @@ def cmd_run(settings: MonitorSettings, *, open_browser: bool) -> int:
                 guard_thread.join(timeout=3.0)
             if guard is not None:
                 guard.wait_idle(timeout=4.0)
+            _managed_kernel_shutdown(guard)
             server.server_close()
             storage.close()
             print("已停止。", flush=True)
@@ -465,6 +500,7 @@ def cmd_app(settings: MonitorSettings, *, hidden: bool = False, start_window: bo
             guard_thread.join(timeout=3.0)
         if guard is not None:
             guard.wait_idle(timeout=4.0)
+        _managed_kernel_shutdown(guard)
         if server is not None:
             try:
                 server.shutdown()
@@ -505,6 +541,7 @@ def cmd_app(settings: MonitorSettings, *, hidden: bool = False, start_window: bo
                 target=_guard_thread, args=(guard, stop_event), name="guard", daemon=True
             )
             guard_thread.start()
+        _managed_kernel_startup(guard)
         if profiles is not None:
             profiles.start_scheduler(stop_event)
         web_thread = threading.Thread(
@@ -813,6 +850,8 @@ def _print_proxy_status(snap: dict[str, Any]) -> None:
     level = str(snap.get("level") or "unknown")
     print(f"代理状态：{snap.get('summary') or level}（{level}）")
     print(f"  检测时间      : {_format_checked_at(snap.get('checked_at'))}")
+    proxy_mode = str(snap.get("proxy_mode") or "attached")
+    print(f"  代理模式      : {'托管内核（managed）' if proxy_mode == 'managed' else '依附 Clash Verge（attached）'}")
     print(
         f"  Clash Verge   : GUI {'运行中' if snap.get('gui_running') else '未运行'}；"
         f"内核 {'运行中' if snap.get('core_running') else '未运行'}"

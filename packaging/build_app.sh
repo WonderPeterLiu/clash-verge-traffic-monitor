@@ -34,6 +34,17 @@ rm -rf "dist/clash-traffic-monitor-app" "${ZIP}" "${DMG}"
 # 尾部由 PyInstaller 追加了 PYZ 归档，绝不能 strip，否则会破坏归档。
 find "${APP}/Contents/Frameworks" -type f \( -name "*.dylib" -o -name "*.so" \) -exec strip -x {} +
 
+# 附第三方许可与声明（mihomo 为 GPL-3.0，见 THIRD_PARTY_NOTICES.md；安装包不含内核二进制）
+RESOURCES="${APP}/Contents/Resources"
+mkdir -p "${RESOURCES}/licenses"
+cp THIRD_PARTY_NOTICES.md "${RESOURCES}/"
+cp licenses/GPL-3.0.txt "${RESOURCES}/licenses/"
+# 安全确认：发行物内不得包含托管内核二进制（内核按需下载，见 docs/P2-standalone-proxy-feasibility.md）
+if find "${APP}" -type f -name "mihomo-*" | grep -q .; then
+  echo "错误：发行物内检测到内核二进制（应按需下载而非打包）" >&2
+  exit 1
+fi
+
 # ad-hoc 签名并校验
 codesign --force --deep --sign - "${APP}"
 codesign --verify --deep --strict --verbose=2 "${APP}"
