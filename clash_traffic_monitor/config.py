@@ -41,11 +41,18 @@ CONFIG_FILE_KEYS = {
     "web_port",
     "process_matching",
     "db_path",
+    "proxy",
     "guard",
     "alerts",
     "subscriptions",
     "autostart",
     "update_check",
+}
+
+# 托管代理模式默认设置；可通过 config.json 的 proxy 块覆盖。
+PROXY_DEFAULTS: dict[str, Any] = {
+    "mode": "attached",  # attached：依附 Clash Verge；managed：本工具托管 mihomo 内核
+    "kernel_path": "",  # 手动指定的内核路径；空表示按需下载到数据目录 kernel/bin/
 }
 
 # 代理守护默认设置；可通过 config.json 的 guard 块覆盖。
@@ -137,6 +144,7 @@ class MonitorSettings:
     explicit_controller: str | None = None
     explicit_secret: str | None = field(default=None, repr=False)
     config_path: Path | None = None
+    proxy: dict[str, Any] = field(default_factory=dict)
     guard: dict[str, Any] = field(default_factory=dict)
     alerts: dict[str, Any] = field(default_factory=dict)
     subscriptions: dict[str, Any] = field(default_factory=dict)
@@ -286,6 +294,8 @@ def _validate_app_config(raw: Any, config_path: Path) -> dict[str, Any]:
             if not isinstance(value, bool):
                 raise ConfigError(f"配置项 process_matching 必须是布尔值：{config_path}")
             result[key] = value
+        elif key == "proxy":
+            result[key] = _validate_proxy_config(value, config_path)
         elif key == "guard":
             result[key] = _validate_guard_config(value, config_path)
         elif key == "alerts":
@@ -296,6 +306,24 @@ def _validate_app_config(raw: Any, config_path: Path) -> dict[str, Any]:
             result[key] = _validate_autostart_config(value, config_path)
         elif key == "update_check":
             result[key] = _validate_update_check_config(value, config_path)
+    return result
+
+
+def _validate_proxy_config(raw: Any, config_path: Path) -> dict[str, Any]:
+    if not isinstance(raw, dict):
+        raise ConfigError(f"配置块 proxy 必须是对象：{config_path}")
+    unknown = sorted(set(raw) - set(PROXY_DEFAULTS))
+    if unknown:
+        raise ConfigError(f"配置块 proxy 包含未知项 {', '.join(unknown)}：{config_path}")
+    result = dict(PROXY_DEFAULTS)
+    mode = str(raw.get("mode", PROXY_DEFAULTS["mode"])).strip().lower()
+    if mode not in ("attached", "managed"):
+        raise ConfigError(f"配置项 proxy.mode 只能是 attached 或 managed：{config_path}")
+    result["mode"] = mode
+    kernel_path = raw.get("kernel_path", PROXY_DEFAULTS["kernel_path"])
+    if not isinstance(kernel_path, str):
+        raise ConfigError(f"配置项 proxy.kernel_path 必须是字符串：{config_path}")
+    result["kernel_path"] = kernel_path.strip()
     return result
 
 
@@ -550,6 +578,8 @@ def resolve_settings(args: Any | None = None) -> MonitorSettings:
     if not isinstance(process_matching, bool):
         raise ConfigError("process_matching 必须是布尔值")
 
+    proxy = dict(PROXY_DEFAULTS)
+    proxy.update(file_cfg.get("proxy") or {})
     guard = dict(GUARD_DEFAULTS)
     file_guard = dict(file_cfg.get("guard") or {})
     guard_policy = dict(GUARD_POLICY_DEFAULTS)
@@ -577,6 +607,7 @@ def resolve_settings(args: Any | None = None) -> MonitorSettings:
         explicit_controller=str(controller).strip() if controller else None,
         explicit_secret=secret,
         config_path=config_path,
+        proxy=proxy,
         guard=guard,
         alerts=alerts,
         subscriptions=subscriptions,

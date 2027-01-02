@@ -605,5 +605,58 @@ class GuardSettingsTests(unittest.TestCase):
         self.assertTrue(policy["respect_manual_stop"])
         self.assertEqual(settings.autostart, {"enabled": True})
 
+class ProxyConfigTests(unittest.TestCase):
+    """proxy 块：attached/managed 模式与 kernel_path 校验。"""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.dir = Path(self._tmp.name)
+        self.path = self.dir / "config.json"
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def write(self, payload: dict) -> None:
+        self.path.write_text(json.dumps(payload), encoding="utf-8")
+
+    def test_defaults(self) -> None:
+        self.write({"clash_dir": str(self.dir)})
+        cfg = load_app_config(self.path)
+        self.assertNotIn("proxy", cfg)  # 未配置时不出现，resolve_settings 落默认值
+
+    def test_valid_managed_block_normalized(self) -> None:
+        self.write({"proxy": {"mode": " managed ", "kernel_path": " /opt/mihomo "}})
+        cfg = load_app_config(self.path)
+        self.assertEqual(cfg["proxy"], {"mode": "managed", "kernel_path": "/opt/mihomo"})
+
+    def test_attached_mode_accepted(self) -> None:
+        self.write({"proxy": {"mode": "attached"}})
+        cfg = load_app_config(self.path)
+        self.assertEqual(cfg["proxy"], {"mode": "attached", "kernel_path": ""})
+
+    def test_invalid_mode_rejected(self) -> None:
+        self.write({"proxy": {"mode": "fork"}})
+        with self.assertRaises(ConfigError):
+            load_app_config(self.path)
+
+    def test_unknown_key_rejected(self) -> None:
+        self.write({"proxy": {"tun": True}})
+        with self.assertRaises(ConfigError):
+            load_app_config(self.path)
+
+    def test_kernel_path_type_rejected(self) -> None:
+        self.write({"proxy": {"kernel_path": 123}})
+        with self.assertRaises(ConfigError):
+            load_app_config(self.path)
+
+    def test_resolve_settings_merges_proxy(self) -> None:
+        self.write({"proxy": {"mode": "managed"}})
+        with mock.patch.dict(
+            os.environ, {"CVTM_CONFIG": str(self.path), "CVTM_DATA_DIR": str(self.dir / "data")}, clear=False
+        ):
+            settings = resolve_settings(None)
+        self.assertEqual(settings.proxy, {"mode": "managed", "kernel_path": ""})
+
+
 if __name__ == "__main__":
     unittest.main()

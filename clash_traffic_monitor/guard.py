@@ -29,6 +29,7 @@ from .clash_api import ClashAPIError, ClashClient, ClashControllerError, discove
 from .config import (
     GUARD_DEFAULTS,
     GUARD_POLICY_DEFAULTS,
+    PROXY_DEFAULTS,
     ClashEndpoint,
     ConfigError,
     MonitorSettings,
@@ -36,6 +37,7 @@ from .config import (
     normalize_controller,
     read_runtime_configs,
 )
+from .kernel import KernelError, KernelManager
 from .storage import Storage, StorageError
 from .system_control import MacSystemController
 
@@ -262,6 +264,7 @@ class ProxyGuard:
         controller: Any | None = None,
         client_factory: Callable[[], Any] | None = None,
         alerts: Any | None = None,
+        kernel: Any | None = None,
     ):
         self.settings = settings
         self.storage = storage
@@ -287,6 +290,11 @@ class ProxyGuard:
             self.override_port = int(guard_cfg.get("mixed_port") or 0)
         except (TypeError, ValueError):
             self.override_port = 0
+
+        proxy_cfg = dict(PROXY_DEFAULTS)
+        proxy_cfg.update(getattr(settings, "proxy", None) or {})
+        self.proxy_mode = proxy_cfg["mode"] if proxy_cfg["mode"] in ("attached", "managed") else "attached"
+        self.kernel_path = str(proxy_cfg.get("kernel_path") or "").strip()
 
         policy_cfg = dict(GUARD_POLICY_DEFAULTS)
         policy_cfg.update(guard_cfg.get("policy") or {})
@@ -314,6 +322,13 @@ class ProxyGuard:
                 )
             controller = MacSystemController(app_path=self.app_path)
         self.controller = controller
+        # 托管模式：内核生命周期由本进程管理；attached 模式不创建 KernelManager
+        if self.proxy_mode == "managed":
+            self.kernel = kernel or KernelManager(
+                settings, alerts=alerts, binary_path=self.kernel_path or None
+            )
+        else:
+            self.kernel = None
         self._client_factory = client_factory or self._discover_client
         self._client: Any | None = None
 
@@ -376,6 +391,10 @@ class ProxyGuard:
     def _initial_port_hint(self) -> int:
         if self.override_port > 0:
             return self.override_port
+        if self.proxy_mode == "managed" and self.kernel is not None:
+            managed = self.kernel.managed_port()
+            if managed:
+                return managed
         return self._config_file_port() or DEFAULT_MIXED_PORT
 
     def _config_file_port(self) -> int | None:
@@ -482,6 +501,12 @@ class ProxyGuard:
     # ------------------------------------------------------------------
 
     def _discover_client(self) -> Any:
+        if self.proxy_mode == "managed" and self.kernel is not None:
+            try:
+                endpoint = self.kernel.control_endpoint()
+            except KernelError as exc:
+                raise ClashControllerError(str(exc)) from exc
+            return ClashClient(endpoint, timeout=2.0)
         if self.settings.clash_dir is not None:
             discovered = discover_controller(
                 self.settings.clash_dir,
@@ -523,6 +548,10 @@ class ProxyGuard:
     def _resolve_port(self, configs: dict[str, Any] | None) -> int:
         if self.override_port > 0:
             return self.override_port
+        if self.proxy_mode == "managed" and self.kernel is not None:
+            managed = self.kernel.managed_port()
+            if managed:
+                return managed
         if isinstance(configs, dict):
             value = configs.get("mixed-port")
             if isinstance(value, (int, float)) and not isinstance(value, bool) and value > 0:
@@ -670,6 +699,7 @@ class ProxyGuard:
                 "running": self._started,
                 "enabled": self.enabled,
                 "mode": "monitor",
+                "proxy_mode": self.proxy_mode,
                 "checked_at": now,
                 "level": "unknown",
                 "summary": "",
@@ -795,6 +825,12 @@ class ProxyGuard:
         with self._state_lock:
             if self._action and self._action.get("running"):
                 return
+        # 托管模式：内核崩溃后由本循环按退避策略自动重启
+        if self.proxy_mode == "managed" and self.kernel is not None:
+            try:
+                self.kernel.ensure_alive()
+            except Exception:  # noqa: BLE001
+                logger.debug("托管内核保活检查失败", exc_info=True)
         try:
             self.sample()
         except Exception:  # noqa: BLE001
@@ -1131,6 +1167,9 @@ class ProxyGuard:
                 self._set_suppressed(False)
             return GuardActionResult(True, "already_on", "代理已开启，无需操作。")
 
+        if self.proxy_mode == "managed" and self.kernel is not None:
+            return self._action_ensure_managed()
+
         if self._verge_system_proxy_disabled():
             return GuardActionResult(
                 False,
@@ -1187,6 +1226,85 @@ class ProxyGuard:
             "请检查 Clash Verge 是否正常运行、订阅是否已加载。",
         )
 
+    def _action_ensure_managed(self) -> GuardActionResult:
+        """托管模式开启代理：启动/保活内核 → 设置系统代理 → 等待生效。"""
+        assert self.kernel is not None
+        port = self.kernel.managed_port() or DEFAULT_MIXED_PORT
+        if not self.kernel.is_running():
+            try:
+                self.kernel.start()
+            except KernelError as exc:
+                if exc.code != "already_running":
+                    return GuardActionResult(
+                        False,
+                        "kernel_start_failed",
+                        f"托管内核启动失败：{exc}",
+                        {"kernel_code": exc.code},
+                    )
+            if self._stop_requested():
+                return GuardActionResult(False, "cancelled", "应用正在退出，操作已取消。")
+
+        try:
+            ok_proxy, proxy_msg = self.controller.enable_system_proxy(port)
+        except Exception as exc:  # noqa: BLE001
+            logger.exception("开启系统代理失败")
+            return GuardActionResult(False, "proxy_enable_failed", f"开启系统代理失败：{exc}")
+        if not ok_proxy:
+            return GuardActionResult(False, "proxy_enable_failed", proxy_msg)
+
+        deadline = self._monotonic() + float(self.ensure_timeout_seconds)
+        while self._monotonic() < deadline:
+            if self._stop_requested():
+                return GuardActionResult(False, "cancelled", "应用正在退出，操作已取消。")
+            self._sleep(1.0)
+            if self._quick_vpn_on():
+                break
+
+        final = self.sample()
+        if final.get("proxy_active"):
+            if self._suppressed:
+                self._set_suppressed(False)
+            return GuardActionResult(
+                True,
+                "enabled",
+                f"代理已开启：托管内核（mixed-port {final['mixed_port']}）正在监听，系统代理已设置。",
+                {
+                    "mixed_port": final["mixed_port"],
+                    "online": final["online"],
+                },
+            )
+        seconds = int(round(self.ensure_timeout_seconds))
+        return GuardActionResult(
+            False,
+            "ensure_timeout",
+            f"托管内核已启动、系统代理已设置，但 {seconds} 秒内代理仍未生效；"
+            "请检查订阅是否已加载（kernel.log 有内核日志）。",
+        )
+
+    def _action_stop_managed(self, state: dict[str, Any]) -> GuardActionResult:
+        """托管模式关闭代理：先清系统代理（避免悬空指向），再停内核。"""
+        assert self.kernel is not None
+        port = int(state.get("mixed_port") or DEFAULT_MIXED_PORT)
+        try:
+            ok_proxy, proxy_msg = self.controller.disable_system_proxy(port)
+        except Exception as exc:  # noqa: BLE001
+            logger.exception("关闭系统代理失败")
+            return GuardActionResult(False, "proxy_disable_failed", f"关闭系统代理失败：{exc}")
+        if not ok_proxy:
+            return GuardActionResult(False, "proxy_disable_failed", proxy_msg)
+
+        kernel_stopped = True
+        if self.kernel.is_running():
+            kernel_stopped = self.kernel.stop()
+        self._set_suppressed(True)
+        suffix = "" if kernel_stopped else "（内核进程未能确认退出）"
+        return GuardActionResult(
+            True,
+            "stopped",
+            f"已关闭代理：系统代理已清除，托管内核已停止{suffix}。可随时点击「开启代理」恢复。",
+            {"mixed_port": port},
+        )
+
     def _action_stop(self) -> GuardActionResult:
         state = self.sample()
         port = int(state.get("mixed_port") or DEFAULT_MIXED_PORT)
@@ -1196,6 +1314,8 @@ class ProxyGuard:
                 "tun_active",
                 "当前处于 TUN 模式，本程序不会修改 TUN 配置；请在 Clash Verge 中关闭 TUN 模式后再试。",
             )
+        if self.proxy_mode == "managed" and self.kernel is not None:
+            return self._action_stop_managed(state)
         if not state["vpn_on"] and not state["system_proxy_on"]:
             self._set_suppressed(True)
             return GuardActionResult(True, "already_off", "代理本就处于关闭状态（系统代理未指向 Clash 端口）。")

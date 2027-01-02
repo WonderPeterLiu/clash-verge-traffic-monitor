@@ -137,6 +137,24 @@ class KernelManager:
             kind="http", address=f"http://127.0.0.1:{controller_port}", secret=secret
         )
 
+    def control_endpoint(self) -> ClashEndpoint:
+        """托管内核的控制接口端点（读取 kernel-info.json，供 guard / 看板复用）。"""
+        if not self._info:
+            self._info = self._load_info()
+        return self._endpoint()
+
+    def managed_port(self) -> int | None:
+        """托管内核的 mixed-port；尚未生成配置时返回 None。"""
+        try:
+            if not self._info:
+                self._info = self._load_info()
+        except KernelError:
+            return None
+        try:
+            return int(self._info.get("mixed_port") or 0) or None
+        except (TypeError, ValueError):
+            return None
+
     def _rotate_kernel_log(self) -> Any:
         """启动前按 app.log 策略轮转 kernel.log，并返回追加句柄。"""
         log_path = self.kernel_dir / KERNEL_LOG_NAME

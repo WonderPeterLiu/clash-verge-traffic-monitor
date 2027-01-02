@@ -7,7 +7,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from clash_traffic_monitor.clash_api import ClashAPIError
+from clash_traffic_monitor.clash_api import ClashAPIError, ClashEndpoint
 from clash_traffic_monitor.config import MonitorSettings
 from clash_traffic_monitor.guard import (
     GuardError,
@@ -16,6 +16,7 @@ from clash_traffic_monitor.guard import (
     is_candidate_node,
     node_region,
 )
+from clash_traffic_monitor.kernel import KernelError
 from clash_traffic_monitor.storage import Storage
 from clash_traffic_monitor.system_control import MacSystemController
 
@@ -131,6 +132,9 @@ class FakeController:
         self.start_effect = True
         self.quit_effect = True
         self.disable_effect = True
+        self.enable_calls: list[int] = []
+        self.enable_result: tuple[bool, str] | None = None  # None → 自动成功消息
+        self.enable_effect = True
 
     def gui_running(self) -> bool:
         return self.gui
@@ -171,6 +175,65 @@ class FakeController:
             self.services = []
         return ok, message
 
+    def enable_system_proxy(
+        self, port: int, *, authorize: bool = True, auth_timeout: float = 120.0
+    ) -> tuple[bool, str]:  # noqa: ARG002
+        self.enable_calls.append(port)
+        if self.enable_result is not None:
+            ok, message = self.enable_result
+        else:
+            ok, message = True, f"已开启系统代理：127.0.0.1:{port}（1 个网络服务）"
+        if ok and self.enable_effect:
+            self.services = ["Ethernet"]
+            self.listening = True  # 模拟托管内核已监听
+        return ok, message
+
+
+class FakeKernel:
+    """模拟托管模式 KernelManager（guard 注入用）。"""
+
+    def __init__(
+        self,
+        *,
+        running: bool = False,
+        port: int = 7899,
+        controller_port: int = 23456,
+        start_error: Exception | None = None,
+        stop_result: bool = True,
+    ) -> None:
+        self._running = running
+        self.port = port
+        self.controller_port = controller_port
+        self.start_error = start_error
+        self.stop_result = stop_result
+        self.start_calls = 0
+        self.stop_calls = 0
+        self.ensure_alive_calls = 0
+
+    def is_running(self) -> bool:
+        return self._running
+
+    def start(self) -> None:
+        self.start_calls += 1
+        if self.start_error is not None:
+            raise self.start_error
+        self._running = True
+
+    def stop(self, *, timeout: float | None = None) -> bool:  # noqa: ARG002
+        self.stop_calls += 1
+        self._running = False
+        return self.stop_result
+
+    def ensure_alive(self) -> bool:
+        self.ensure_alive_calls += 1
+        return self._running
+
+    def managed_port(self) -> int | None:
+        return self.port
+
+    def control_endpoint(self) -> ClashEndpoint:
+        return ClashEndpoint("http", f"http://127.0.0.1:{self.controller_port}", "fake-secret")
+
 
 class GuardTestBase(unittest.TestCase):
     def setUp(self) -> None:
@@ -194,6 +257,8 @@ class GuardTestBase(unittest.TestCase):
         client: FakeClient | None = None,
         guard_cfg: dict | None = None,
         clash_dir: Path | None = None,
+        proxy_cfg: dict | None = None,
+        kernel: FakeKernel | None = None,
     ) -> tuple[ProxyGuard, FakeController, FakeClient]:
         if controller is None:
             controller = FakeController(str(self.app_dir))
@@ -203,9 +268,16 @@ class GuardTestBase(unittest.TestCase):
             data_dir=self.tmp,
             db_path=self.db_path,
             clash_dir=clash_dir,
+            proxy=dict(proxy_cfg or {}),
             guard=dict(guard_cfg or {}),
         )
-        guard = ProxyGuard(settings, self.storage, controller=controller, client_factory=lambda: client)
+        guard = ProxyGuard(
+            settings,
+            self.storage,
+            controller=controller,
+            client_factory=lambda: client,
+            kernel=kernel,
+        )
         guard._clock = lambda: self.wall
         guard._monotonic = lambda: self.mono
         guard._sleep_impl = lambda seconds: setattr(self, "mono", self.mono + float(seconds))
@@ -971,6 +1043,114 @@ class CliHelperTests(GuardTestBase):
         with self.assertRaises(GuardError) as ctx:
             guard.switch_node("日本02", "日本03")
         self.assertEqual(ctx.exception.code, "not_selector")
+
+
+class ManagedModeTests(GuardTestBase):
+    """proxy.mode = managed：内核启动/停止分支与控制接口复用。"""
+
+    def make_managed(
+        self,
+        *,
+        kernel: FakeKernel | None = None,
+        controller: FakeController | None = None,
+        client: FakeClient | None = None,
+    ) -> tuple[ProxyGuard, FakeController, FakeClient, FakeKernel]:
+        kernel = kernel or FakeKernel()
+        guard, controller, client = self.make_guard(
+            controller=controller,
+            client=client,
+            proxy_cfg={"mode": "managed", "kernel_path": ""},
+            kernel=kernel,
+        )
+        return guard, controller, client, kernel
+
+    def test_attached_is_default(self) -> None:
+        guard, _, _ = self.make_guard()
+        self.assertEqual(guard.proxy_mode, "attached")
+        self.assertIsNone(guard.kernel)
+        snap = guard.sample(persist=False)
+        self.assertEqual(snap["proxy_mode"], "attached")
+
+    def test_ensure_managed_starts_kernel_and_enables_proxy(self) -> None:
+        guard, controller, _, kernel = self.make_managed(
+            controller=FakeController(str(self.app_dir), gui=False, listening=False, services=[])
+        )
+        result = guard.execute("ensure")
+        self.assertTrue(result.ok)
+        self.assertEqual(result.code, "enabled")
+        self.assertEqual(kernel.start_calls, 1)
+        self.assertEqual(controller.enable_calls, [7899])
+        self.assertEqual(controller.quit_calls, 0)  # managed 不动 Clash Verge GUI
+        self.assertIn("托管内核", result.message)
+
+    def test_ensure_managed_kernel_start_failure(self) -> None:
+        kernel = FakeKernel(start_error=KernelError("内核不存在", code="kernel_missing"))
+        guard, controller, _, _ = self.make_managed(
+            kernel=kernel,
+            controller=FakeController(str(self.app_dir), gui=False, listening=False, services=[]),
+        )
+        result = guard.execute("ensure")
+        self.assertFalse(result.ok)
+        self.assertEqual(result.code, "kernel_start_failed")
+        self.assertEqual(controller.enable_calls, [])
+        self.assertEqual(result.detail.get("kernel_code"), "kernel_missing")
+
+    def test_ensure_managed_skips_start_when_running(self) -> None:
+        kernel = FakeKernel(running=True)
+        guard, controller, _, kernel = self.make_managed(
+            kernel=kernel,
+            controller=FakeController(str(self.app_dir), gui=False, listening=False, services=[]),
+        )
+        result = guard.execute("ensure")
+        self.assertTrue(result.ok)
+        self.assertEqual(kernel.start_calls, 0)
+        self.assertEqual(controller.enable_calls, [7899])
+
+    def test_ensure_managed_proxy_enable_failure(self) -> None:
+        controller = FakeController(
+            str(self.app_dir), gui=False, listening=False, services=[]
+        )
+        controller.enable_result = (False, "已取消管理员授权，系统代理未更改。")
+        guard, _, _, kernel = self.make_managed(controller=controller)
+        result = guard.execute("ensure")
+        self.assertFalse(result.ok)
+        self.assertEqual(result.code, "proxy_enable_failed")
+        self.assertEqual(kernel.start_calls, 1)  # 内核已启动，仅系统代理失败
+
+    def test_stop_managed_disables_proxy_then_stops_kernel(self) -> None:
+        kernel = FakeKernel(running=True)
+        guard, controller, _, _ = self.make_managed(kernel=kernel)
+        result = guard.execute("stop")
+        self.assertTrue(result.ok)
+        self.assertEqual(result.code, "stopped")
+        self.assertEqual(controller.disable_calls, [7899])
+        self.assertEqual(kernel.stop_calls, 1)
+        self.assertEqual(controller.quit_calls, 0)
+
+    def test_stop_managed_keeps_kernel_when_proxy_disable_fails(self) -> None:
+        kernel = FakeKernel(running=True)
+        guard, controller, _, _ = self.make_managed(kernel=kernel)
+        controller.disable_result = (False, "已取消管理员授权，系统代理未更改（Clash Verge 保持运行）。")
+        result = guard.execute("stop")
+        self.assertFalse(result.ok)
+        self.assertEqual(result.code, "proxy_disable_failed")
+        self.assertEqual(kernel.stop_calls, 0)  # 系统代理未清除前不停内核
+
+    def test_managed_client_uses_kernel_endpoint(self) -> None:
+        guard, _, _, kernel = self.make_managed()
+        client = guard._discover_client()  # noqa: SLF001 — 不应抛出，指向内核端点
+        self.assertIsNotNone(client)
+        endpoint = kernel.control_endpoint()
+        self.assertEqual(endpoint.address, "http://127.0.0.1:23456")
+        self.assertEqual(endpoint.secret, "fake-secret")
+        self.assertEqual(guard._resolve_port(None), 7899)  # noqa: SLF001
+        self.assertEqual(guard._initial_port_hint(), 7899)  # noqa: SLF001
+
+    def test_managed_loop_sample_keeps_kernel_alive(self) -> None:
+        guard, _, _, kernel = self.make_managed()
+        guard.enabled = True
+        guard._loop_sample()  # noqa: SLF001
+        self.assertGreaterEqual(kernel.ensure_alive_calls, 1)
 
 
 if __name__ == "__main__":

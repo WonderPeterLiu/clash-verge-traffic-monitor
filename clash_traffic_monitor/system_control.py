@@ -309,6 +309,50 @@ class MacSystemController:
             return False, f"系统代理已执行关闭命令，但仍检测到指向 Clash 端口的服务：{'、'.join(still)}"
         return True, self._closed_message(port, targets)
 
+    def enable_system_proxy(self, port: int, *, authorize: bool = True, auth_timeout: float = 120.0) -> tuple[bool, str]:
+        """为所有网络服务开启指向 127.0.0.1:<port> 的系统代理（managed 模式专用）。
+
+        写入 web / secure web / socksfirewall 三类代理（重复设置幂等）。
+        权限不足时按 disable_system_proxy 的同一模式走系统管理员授权。
+        返回 (是否成功, 中文说明)。
+        """
+        services = self.list_network_services()
+        if not services:
+            return False, "未找到任何网络服务，无法开启系统代理"
+        commands: list[list[str]] = []
+        for service in services:
+            commands.append([self._networksetup, "-setwebproxy", service, "127.0.0.1", str(port)])
+            commands.append([self._networksetup, "-setsecurewebproxy", service, "127.0.0.1", str(port)])
+            commands.append([self._networksetup, "-setsocksfirewallproxy", service, "127.0.0.1", str(port)])
+        failed: list[str] = []
+        for command in commands:
+            result = self._exec(command, timeout=15.0)
+            if result.returncode != 0:
+                failed.append(command[2])
+        if not failed:
+            return True, f"已开启系统代理：127.0.0.1:{port}（{len(services)} 个网络服务）"
+        if not authorize:
+            return False, f"开启系统代理失败（需要管理员权限）：{'、'.join(sorted(set(failed)))}"
+        # 仅对失败的服务通过一次管理员授权重试全部三类命令
+        retry_services = sorted(set(failed))
+        parts: list[str] = []
+        for service in retry_services:
+            for flag in ("-setwebproxy", "-setsecurewebproxy", "-setsocksfirewallproxy"):
+                parts.append(
+                    f"{shlex.quote(self._networksetup)} {flag} {shlex.quote(service)} 127.0.0.1 {port}"
+                )
+        shell_cmd = " ; ".join(parts)
+        apple_payload = shell_cmd.replace("\\", "\\\\").replace('"', '\\"')
+        script = f'do shell script "{apple_payload}" with administrator privileges'
+        result = self._exec(["osascript", "-e", script], timeout=auth_timeout)
+        if result.returncode != 0:
+            stderr = (result.stderr or "").strip()
+            if "cancel" in stderr.lower() or "-128" in stderr:
+                return False, "已取消管理员授权，系统代理未更改。"
+            detail = stderr.splitlines()[-1][:160] if stderr else f"exit {result.returncode}"
+            return False, f"开启系统代理失败：{detail}"
+        return True, f"已开启系统代理：127.0.0.1:{port}（经管理员授权）"
+
     @staticmethod
     def _describe_targets(targets: Sequence[tuple[str, str]]) -> str:
         return "、".join(f"{service}/{kind}" for service, kind in targets)

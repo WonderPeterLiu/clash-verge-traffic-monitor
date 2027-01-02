@@ -27,7 +27,9 @@ from .config import (
     discover_endpoints,
     resolve_settings,
 )
+from .config_gen import read_kernel_info
 from .guard import GuardError, ProxyGuard
+from .kernel import KernelManager
 from .instance import (
     APP_LOCK_NAME,
     COLLECTOR_LOCK_NAME,
@@ -679,6 +681,34 @@ def cmd_doctor(settings: MonitorSettings) -> int:
     return 0 if ok else 1
 
 
+def _print_managed_kernel_section(settings: MonitorSettings) -> None:
+    """doctor [6a]：managed 模式内核自检（二进制 / 配置 / 端口）。"""
+    print("\n[6a] 托管模式自检（mihomo 内核）")
+    manager = KernelManager(settings)
+    binary = manager.binary_path
+    ok_kernel = binary.is_file() and os.access(binary, os.X_OK)
+    if ok_kernel:
+        print(f"  内核二进制      : {binary}")
+    else:
+        print(
+            f"  ✗ 内核二进制    : {binary} 不存在或不可执行；"
+            "请先启用一次托管模式触发下载，或在 proxy.kernel_path 指定路径"
+        )
+    info = read_kernel_info(manager.kernel_dir)
+    if not info:
+        print("  ✗ 内核配置      : 尚未生成（kernel/config.yaml 与 kernel-info.json 缺失）")
+        return
+    port = info.get("mixed_port")
+    controller_port = info.get("controller_port")
+    print(f"  内核配置        : kernel/config.yaml（mixed-port {port}，控制接口 127.0.0.1:{controller_port}）")
+    listening = False
+    try:
+        listening = MacSystemController().port_listening(int(port or 0))
+    except Exception:  # noqa: BLE001
+        pass
+    print(f"  代理端口        : {port}（{'正在监听' if listening else '未监听（内核未运行时属正常）'}）")
+
+
 def _print_proxy_guard_section(settings: MonitorSettings) -> None:
     guard_cfg = dict(GUARD_DEFAULTS)
     guard_cfg.update(settings.guard or {})
@@ -693,9 +723,13 @@ def _print_proxy_guard_section(settings: MonitorSettings) -> None:
         f"检测间隔 {interval} 秒；节点延迟阈值 {threshold} ms"
     )
     print(f"  在线探测        : {'开启' if online_probe else '关闭'}（{test_url}）")
+    proxy_mode = str((getattr(settings, "proxy", None) or {}).get("mode") or "attached")
+    print(f"  代理模式        : {'托管内核（managed）' if proxy_mode == 'managed' else '依附 Clash Verge（attached）'}")
     if not MacSystemController.is_supported():
         print("  - 非 macOS 平台，代理守护不可用")
         return
+    if proxy_mode == "managed":
+        _print_managed_kernel_section(settings)
     storage: Storage | None = None
     try:
         storage = Storage(settings.db_path)
