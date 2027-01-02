@@ -12,6 +12,7 @@ from pathlib import Path
 
 from .clash_api import ClashAPIError, ClashClient, ClashControllerError, discover_controller
 from .config import ClashEndpoint, ConfigError, MonitorSettings, __version__
+from .config_gen import read_kernel_info
 from .models import ObservedConnection
 from .normalize import normalize_app, normalize_site
 from .storage import Storage, StorageError
@@ -142,6 +143,9 @@ class Collector:
         self.clash_dir: Path | None = settings.clash_dir
         self.explicit_controller = settings.explicit_controller
         self.explicit_secret = settings.explicit_secret
+        self.managed_kernel_dir: Path | None = (
+            settings.data_dir / "kernel" if (settings.proxy or {}).get("mode") == "managed" else None
+        )
 
         self.client: ClashClient | None = None
         self.endpoint: ClashEndpoint | None = None
@@ -216,6 +220,9 @@ class Collector:
     # ------------------------------------------------------------------
 
     def connect_and_prepare(self) -> None:
+        if self.managed_kernel_dir is not None:
+            self._connect_managed_kernel()
+            return
         if self.clash_dir is None:
             raise ClashControllerError(
                 "未找到 Clash Verge 配置目录。请确认已安装并运行 Clash Verge，"
@@ -227,6 +234,34 @@ class Collector:
         self.client = discovered.client
         self.endpoint = discovered.endpoint
         self.version = discovered.version
+        self._load_index(force=True)
+        self._apply_process_matching(initial=True)
+
+    def _connect_managed_kernel(self) -> None:
+        """managed 模式下从 kernel-info.json 读取托管内核的控制端点与 secret。
+
+        内核重启后控制器端口/secret 可能变化，因此每次重连都重新读文件。
+        """
+        assert self.managed_kernel_dir is not None
+        info = read_kernel_info(self.managed_kernel_dir)
+        if not info:
+            raise ClashControllerError("托管内核控制信息尚未就绪（kernel-info.json 缺失）")
+        port = info.get("controller_port")
+        if not isinstance(port, int) or isinstance(port, bool) or not 1 <= port <= 65535:
+            raise ClashControllerError("托管内核控制信息无效（controller_port 缺失）")
+        endpoint = ClashEndpoint(
+            kind="http",
+            address=f"http://127.0.0.1:{port}",
+            secret=str(info.get("secret") or ""),
+        )
+        client = ClashClient(endpoint, timeout=3.0)
+        try:
+            version = client.get_version()
+        except ClashAPIError as exc:
+            raise ClashControllerError(f"无法连接托管内核控制接口：{exc}") from exc
+        self.client = client
+        self.endpoint = endpoint
+        self.version = version
         self._load_index(force=True)
         self._apply_process_matching(initial=True)
 

@@ -661,5 +661,73 @@ def make_observed(cid: str, started_at: int):
     )
 
 
+class ManagedCollectorTests(unittest.TestCase):
+    """managed 模式下采集器必须连接托管内核的 kernel-info 端点，而非 Clash Verge 旧端口。"""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+        self.kernel_dir = self.root / "kernel"
+        self.kernel_dir.mkdir()
+        self.settings = MonitorSettings(
+            data_dir=self.root,
+            db_path=self.root / "traffic.db",
+            clash_dir=None,
+            proxy={"mode": "managed", "kernel_path": ""},
+            process_matching=False,
+        )
+        self.storage = Storage(self.settings.db_path)
+
+    def tearDown(self) -> None:
+        self.storage.close()
+        self._tmp.cleanup()
+
+    def _write_info(self, port: int, secret: str = "s3cr3t") -> None:
+        import json
+
+        (self.kernel_dir / "kernel-info.json").write_text(
+            json.dumps({"version": 1, "controller_port": port, "secret": secret}),
+            encoding="utf-8",
+        )
+
+    def test_uses_kernel_info_endpoint_and_secret(self) -> None:
+        self._write_info(36641, "my-secret")
+        fake = FakeClient(find_process_mode="always")
+        collector = Collector(self.settings, self.storage)
+        with (
+            mock.patch.object(collector_mod, "ClashClient", return_value=fake) as client_cls,
+            mock.patch.object(collector_mod, "discover_controller") as discover,
+        ):
+            collector.connect_and_prepare()
+        discover.assert_not_called()
+        endpoint = client_cls.call_args.args[0]
+        self.assertEqual((endpoint.kind, endpoint.address, endpoint.secret),
+                         ("http", "http://127.0.0.1:36641", "my-secret"))
+        self.assertIs(collector.client, fake)
+        self.assertEqual(collector.endpoint, endpoint)
+
+    def test_missing_kernel_info_raises_without_fallback(self) -> None:
+        collector = Collector(self.settings, self.storage)
+        with (
+            mock.patch.object(collector_mod, "discover_controller") as discover,
+            self.assertRaises(ClashControllerError),
+        ):
+            collector.connect_and_prepare()
+        discover.assert_not_called()
+
+    def test_reconnect_reads_new_controller_port(self) -> None:
+        self._write_info(36641)
+        fake = FakeClient(find_process_mode="always")
+        collector = Collector(self.settings, self.storage)
+        with mock.patch.object(collector_mod, "ClashClient", return_value=fake) as client_cls:
+            collector.connect_and_prepare()
+            self.assertEqual(client_cls.call_args.args[0].address, "http://127.0.0.1:36641")
+            self._write_info(41234, "rotated")
+            collector.connect_and_prepare()
+            endpoint = client_cls.call_args.args[0]
+            self.assertEqual((endpoint.address, endpoint.secret),
+                             ("http://127.0.0.1:41234", "rotated"))
+
+
 if __name__ == "__main__":
     unittest.main()
