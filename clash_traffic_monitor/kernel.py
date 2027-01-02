@@ -306,8 +306,8 @@ class KernelManager:
         """内核崩溃后按指数退避自动重启；连续失败达到上限时发提醒。"""
         with self._lock:
             if not self._auto_restart:
-                return self.is_running
-            if self.is_running and self._healthy():
+                return self.is_running()
+            if self.is_running() and self._healthy():
                 if self._consecutive_failures:
                     self._consecutive_failures = 0
                     self._backoff = RESTART_BACKOFF_INITIAL
@@ -355,7 +355,6 @@ class KernelManager:
     # 状态
     # ------------------------------------------------------------------
 
-    @property
     def is_running(self) -> bool:
         proc = self._process
         return proc is not None and proc.poll() is None

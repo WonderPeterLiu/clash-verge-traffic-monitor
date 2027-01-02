@@ -133,6 +133,12 @@ class KernelTestBase(unittest.TestCase):
 
 
 class StartStopTests(KernelTestBase):
+    def test_is_running_is_method_contract(self) -> None:
+        """契约：is_running 必须是方法（guard/cli 均按 is_running() 调用，FakeKernel 亦然）。"""
+        manager = self.make_manager()
+        self.assertTrue(callable(manager.is_running))
+        self.assertFalse(manager.is_running())
+
     def test_start_requires_binary(self) -> None:
         self.write_config()
         self.binary.unlink()
