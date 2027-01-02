@@ -591,6 +591,29 @@ class Storage:
             for row in rows
         ]
 
+    def latest_node_delays(self, since_ms: int | None = None) -> dict[str, dict[str, Any]]:
+        """返回每个节点最近一次延迟采样 {node: {at_ms, delay_ms}}，供优先地区选点使用。"""
+        clauses = []
+        params: list[Any] = []
+        if since_ms is not None:
+            clauses.append("at_ms >= ?")
+            params.append(int(since_ms))
+        where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
+        sql = (
+            "SELECT d.node, d.at_ms, d.delay_ms FROM node_delays d "
+            "JOIN (SELECT node, MAX(at_ms) AS max_at FROM node_delays" + where + " GROUP BY node) m "
+            "ON d.node = m.node AND d.at_ms = m.max_at"
+        )
+        with self.reading() as conn:
+            rows = conn.execute(sql, params).fetchall()
+        result: dict[str, dict[str, Any]] = {}
+        for row in rows:
+            result[str(row["node"])] = {
+                "at_ms": int(row["at_ms"]),
+                "delay_ms": int(row["delay_ms"]),
+            }
+        return result
+
     def prune_node_delays(self, now_ms: int | None = None) -> int:
         """清理超过 7 天的节点延迟样本，返回删除条数。"""
         now = _now_ms() if now_ms is None else int(now_ms)

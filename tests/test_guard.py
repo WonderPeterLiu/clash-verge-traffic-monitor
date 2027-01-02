@@ -495,8 +495,9 @@ class SampleTests(GuardTestBase):
         guard, _, client = self.make_guard(guard_cfg={"selector_group": "GLOBAL"})
         snap = guard.sample()
         self.assertEqual(snap["selector_group"], "GLOBAL")
-        self.assertEqual(snap["current_node"], "宝妈云")
-        self.assertEqual(snap["node_count"], 1)  # DIRECT 非候选；组名「宝妈云」不在排除列表
+        self.assertEqual(snap["current_selector"], "宝妈云")
+        self.assertEqual(snap["current_node"], "日本03")  # 沿 GLOBAL → 宝妈云 解析到实际节点
+        self.assertEqual(snap["node_count"], 5)
 
         guard, _, client = self.make_guard(guard_cfg={"selector_group": "不存在的组"})
         snap = guard.sample()

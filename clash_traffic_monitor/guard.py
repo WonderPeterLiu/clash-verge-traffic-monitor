@@ -18,6 +18,7 @@ from __future__ import annotations
 import copy
 import logging
 import os
+import re
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -36,6 +37,7 @@ from .config import (
     load_yaml_file,
     normalize_controller,
     read_runtime_configs,
+    update_proxy_preference,
 )
 from .config_gen import (
     SubscriptionProvider,
@@ -105,51 +107,139 @@ AD_KEYWORDS = (
 )
 
 # (匹配关键词, 规范地区名)；按关键词长度倒序匹配，优先匹配更具体的地名。
+# 同时支持中文地名与常见的英文国家/城市缩写（英文按词边界匹配，避免误伤）。
 _REGION_KEYWORDS: tuple[tuple[str, str], ...] = tuple(
     sorted(
         [
             ("香港", "香港"),
+            ("Hong Kong", "香港"),
+            ("HKG", "香港"),
+            ("HK", "香港"),
             ("澳门", "澳门"),
-            ("台湾", "台湾"),
+            ("Macau", "澳门"),
+            ("台湾", "中国台湾"),
+            ("Taipei", "中国台湾"),
+            ("TWN", "中国台湾"),
+            ("TW", "中国台湾"),
             ("日本", "日本"),
+            ("Japan", "日本"),
+            ("Tokyo", "日本"),
+            ("Osaka", "日本"),
+            ("JPN", "日本"),
+            ("JP", "日本"),
             ("韩国", "韩国"),
+            ("Seoul", "韩国"),
+            ("KOR", "韩国"),
+            ("KR", "韩国"),
             ("新加坡", "新加坡"),
             ("狮城", "新加坡"),
+            ("Singapore", "新加坡"),
+            ("SGP", "新加坡"),
+            ("SG", "新加坡"),
             ("马来西亚", "马来"),
             ("马来", "马来"),
+            ("Malaysia", "马来"),
             ("印度尼西亚", "印尼"),
             ("印尼", "印尼"),
             ("美国", "美国"),
+            ("America", "美国"),
+            ("Los Angeles", "美国"),
+            ("California", "美国"),
+            ("USA", "美国"),
+            ("US", "美国"),
+            ("LA", "美国"),
             ("英国", "英国"),
+            ("London", "英国"),
+            ("Britain", "英国"),
+            ("UK", "英国"),
             ("德国", "德国"),
+            ("Frankfurt", "德国"),
+            ("Germany", "德国"),
+            ("DEU", "德国"),
+            ("DE", "德国"),
             ("法国", "法国"),
+            ("Paris", "法国"),
+            ("France", "法国"),
+            ("FRA", "法国"),
+            ("FR", "法国"),
             ("荷兰", "荷兰"),
+            ("Amsterdam", "荷兰"),
+            ("Netherlands", "荷兰"),
+            ("NLD", "荷兰"),
+            ("NL", "荷兰"),
             ("加拿大", "加拿大"),
+            ("Toronto", "加拿大"),
+            ("Canada", "加拿大"),
+            ("CAN", "加拿大"),
+            ("CA", "加拿大"),
             ("澳大利亚", "澳大利亚"),
             ("澳洲", "澳大利亚"),
+            ("Sydney", "澳大利亚"),
+            ("Australia", "澳大利亚"),
+            ("AUS", "澳大利亚"),
+            ("AU", "澳大利亚"),
             ("新西兰", "新西兰"),
+            ("New Zealand", "新西兰"),
+            ("NZL", "新西兰"),
+            ("NZ", "新西兰"),
             ("土耳其", "土耳其"),
+            ("Istanbul", "土耳其"),
+            ("Turkey", "土耳其"),
+            ("TR", "土耳其"),
             ("越南", "越南"),
+            ("Vietnam", "越南"),
+            ("VN", "越南"),
             ("泰国", "泰国"),
+            ("Bangkok", "泰国"),
+            ("Thailand", "泰国"),
+            ("TH", "泰国"),
             ("瑞典", "瑞典"),
+            ("Sweden", "瑞典"),
+            ("SE", "瑞典"),
             ("菲律宾", "菲律宾"),
+            ("Philippines", "菲律宾"),
+            ("PH", "菲律宾"),
             ("印度", "印度"),
+            ("Mumbai", "印度"),
+            ("India", "印度"),
             ("俄罗斯", "俄罗斯"),
+            ("Moscow", "俄罗斯"),
+            ("Russia", "俄罗斯"),
+            ("RU", "俄罗斯"),
             ("巴西", "巴西"),
+            ("Brazil", "巴西"),
+            ("BR", "巴西"),
             ("阿根廷", "阿根廷"),
+            ("Argentina", "阿根廷"),
+            ("AR", "阿根廷"),
             ("阿联酋", "阿联酋"),
             ("迪拜", "阿联酋"),
+            ("Dubai", "阿联酋"),
+            ("UAE", "阿联酋"),
             ("意大利", "意大利"),
+            ("Italy", "意大利"),
+            ("IT", "意大利"),
             ("西班牙", "西班牙"),
+            ("Spain", "西班牙"),
+            ("ES", "西班牙"),
             ("瑞士", "瑞士"),
+            ("Switzerland", "瑞士"),
+            ("CH", "瑞士"),
             ("波兰", "波兰"),
+            ("Poland", "波兰"),
+            ("PL", "波兰"),
             ("乌克兰", "乌克兰"),
+            ("Ukraine", "乌克兰"),
+            ("UA", "乌克兰"),
             ("以色列", "以色列"),
+            ("Israel", "以色列"),
+            ("IL", "以色列"),
         ],
         key=lambda item: len(item[0]),
         reverse=True,
     )
 )
+_REGION_CANONICAL: frozenset[str] = frozenset(canonical for _, canonical in _REGION_KEYWORDS)
 
 
 class GuardError(RuntimeError):
@@ -181,17 +271,30 @@ def _strip_leading_symbols(name: str) -> str:
     return name[index:].strip()
 
 
+def _keyword_matches(text: str, keyword: str, *, prefix_only: bool) -> bool:
+    if keyword.isascii():
+        pattern = r"(?<![A-Za-z0-9])" + re.escape(keyword) + r"(?![A-Za-z0-9])"
+        if prefix_only:
+            pattern = r"^" + pattern
+        return bool(re.search(pattern, text, re.IGNORECASE))
+    if prefix_only:
+        return text.startswith(keyword)
+    return keyword in text
+
+
 def node_region(name: str) -> str:
-    """从节点名识别地区（支持国旗 emoji 等前缀符号）；无法识别返回空字符串。"""
+    """从节点名识别地区（支持国旗 emoji、中英文地名与常见缩写）；无法识别返回空字符串。"""
     text = str(name or "").strip()
     if not text:
         return ""
     cleaned = _strip_leading_symbols(text)
     for keyword, canonical in _REGION_KEYWORDS:
-        if cleaned.startswith(keyword) or text.startswith(keyword):
+        if _keyword_matches(cleaned, keyword, prefix_only=True) or _keyword_matches(
+            text, keyword, prefix_only=True
+        ):
             return canonical
     for keyword, canonical in _REGION_KEYWORDS:
-        if keyword in cleaned:
+        if _keyword_matches(cleaned, keyword, prefix_only=False):
             return canonical
     return ""
 
@@ -211,6 +314,131 @@ def is_candidate_node(name: str) -> bool:
         elif keyword in text:
             return False
     return True
+
+
+# 托管模式 config_gen.py 使用的固定策略组名；attached 模式下仅作参考。
+PROXY_GROUP_NAME = "代理"
+AUTO_GROUP_NAME = "自动选择"
+MANUAL_GROUP_NAME = "手动选择"
+_SELECTOR_TYPES = frozenset({"Selector", "URLTest", "Fallback", "LoadBalance"})
+
+
+@dataclass(frozen=True)
+class SelectionInfo:
+    """沿策略组链解析出的实际出口节点与选择方式。"""
+
+    group: str
+    current: str
+    actual_node: str
+    region: str
+    selection_mode: str  # auto / manual / direct / unknown
+    chain: tuple[str, ...] = ()
+
+
+def pick_selector_group(
+    proxies: dict[str, Any], explicit: str = ""
+) -> tuple[str, dict[str, Any], str | None]:
+    """选出用于展示/切换的策略组：显式指定优先，否则取节点最多的 Selector。"""
+    name = str(explicit or "").strip()
+    if name:
+        info = proxies.get(name)
+        if isinstance(info, dict) and info.get("type") == "Selector":
+            return name, info, None
+        return "", {}, f"未找到可用的 Selector 策略组「{name}」"
+    candidates: list[tuple[str, dict[str, Any]]] = []
+    for key, info in proxies.items():
+        if not isinstance(info, dict) or info.get("type") != "Selector":
+            continue
+        if not info.get("all"):
+            continue
+        if key in GROUP_BUILTIN_NAMES or key.upper() in GROUP_BUILTIN_NAMES:
+            continue
+        candidates.append((key, info))
+    if not candidates:
+        return "", {}, "未找到可用的 Selector 策略组"
+    candidates.sort(key=lambda item: -len(item[1].get("all") or []))
+    name, info = candidates[0]
+    return name, info, None
+
+
+def resolve_selection(proxies: dict[str, Any], group: str = "") -> SelectionInfo:
+    """把策略组的 `now` 逐层解析到真实出口节点，避免把策略组名误当成节点名。"""
+    if not isinstance(proxies, dict):
+        return SelectionInfo("", "", "", "", "unknown")
+    root = str(group or "").strip() or PROXY_GROUP_NAME
+    if root not in proxies:
+        root, _, _ = pick_selector_group(proxies)
+    if not root:
+        return SelectionInfo("", "", "", "", "unknown")
+    chain: list[str] = [root]
+    seen: set[str] = set()
+    current = root
+    auto_seen = False
+    while len(chain) <= 8:
+        info = proxies.get(current)
+        if not isinstance(info, dict) or info.get("type") not in _SELECTOR_TYPES:
+            break
+        if info.get("type") != "Selector":
+            auto_seen = True
+        nxt = str(info.get("now") or "").strip()
+        if not nxt or nxt in seen:
+            break
+        seen.add(nxt)
+        if nxt == AUTO_GROUP_NAME:
+            auto_seen = True
+        chain.append(nxt)
+        current = nxt
+    actual = chain[-1]
+    if actual.upper() in ("DIRECT", "REJECT", "REJECT-DROP"):
+        mode = "direct"
+    elif auto_seen:
+        mode = "auto"
+    elif len(chain) > 1:
+        mode = "manual"
+    else:
+        mode = "unknown"
+    return SelectionInfo(
+        group=root,
+        current=str(proxies.get(root, {}).get("now") or ""),
+        actual_node=actual,
+        region=node_region(actual),
+        selection_mode=mode,
+        chain=tuple(chain),
+    )
+
+
+def selector_group_for_node(proxies: dict[str, Any], node: str) -> tuple[str, bool]:
+    """返回可直接选中 node 的 Selector 组名，以及是否需要先把「代理」指向「手动选择」。"""
+    if not isinstance(proxies, dict) or not node:
+        return "", False
+    proxy_info = proxies.get(PROXY_GROUP_NAME)
+    if (
+        isinstance(proxy_info, dict)
+        and proxy_info.get("type") == "Selector"
+        and node in (proxy_info.get("all") or [])
+    ):
+        return PROXY_GROUP_NAME, False
+    manual_info = proxies.get(MANUAL_GROUP_NAME)
+    if (
+        isinstance(manual_info, dict)
+        and manual_info.get("type") == "Selector"
+        and node in (manual_info.get("all") or [])
+    ):
+        need_parent = bool(
+            isinstance(proxy_info, dict)
+            and proxy_info.get("type") == "Selector"
+            and proxy_info.get("now") != MANUAL_GROUP_NAME
+        )
+        return MANUAL_GROUP_NAME, need_parent
+    for name, info in proxies.items():
+        if (
+            isinstance(info, dict)
+            and info.get("type") == "Selector"
+            and name not in GROUP_BUILTIN_NAMES
+            and node in (info.get("all") or [])
+        ):
+            return name, False
+    return "", False
 
 
 def default_proxy_status(enabled: bool = True, mixed_port: int = DEFAULT_MIXED_PORT) -> dict[str, Any]:
@@ -242,6 +470,13 @@ def default_proxy_status(enabled: bool = True, mixed_port: int = DEFAULT_MIXED_P
         "mixed_port": int(mixed_port or DEFAULT_MIXED_PORT),
         "selector_group": "",
         "current_node": "",
+        "current_selector": "",
+        "current_region": "",
+        "current_status": "unknown",
+        "current_latency_ms": None,
+        "selection_mode": "unknown",
+        "preferred_region": "",
+        "regions": [],
         "node_count": 0,
         "suppressed": False,
         "error": None,
@@ -302,6 +537,9 @@ class ProxyGuard:
         proxy_cfg.update(getattr(settings, "proxy", None) or {})
         self.proxy_mode = proxy_cfg["mode"] if proxy_cfg["mode"] in ("attached", "managed") else "attached"
         self.kernel_path = str(proxy_cfg.get("kernel_path") or "").strip()
+        preferred = str(proxy_cfg.get("preferred_region") or "").strip()
+        self.preferred_region = preferred if preferred in _REGION_CANONICAL else ""
+        self._last_auto_region_check = 0.0
 
         policy_cfg = dict(GUARD_POLICY_DEFAULTS)
         policy_cfg.update(guard_cfg.get("policy") or {})
@@ -568,26 +806,7 @@ class ProxyGuard:
     def _pick_group(
         self, proxies: dict[str, Any], group_override: str = ""
     ) -> tuple[str, dict[str, Any], str | None]:
-        explicit = (group_override or self.selector_group or "").strip()
-        if explicit:
-            info = proxies.get(explicit)
-            if isinstance(info, dict) and info.get("type") == "Selector":
-                return explicit, info, None
-            return "", {}, f"未找到可用的 Selector 策略组「{explicit}」"
-        candidates: list[tuple[str, dict[str, Any]]] = []
-        for name, info in proxies.items():
-            if not isinstance(info, dict) or info.get("type") != "Selector":
-                continue
-            if not info.get("all"):
-                continue
-            if name in GROUP_BUILTIN_NAMES or name.upper() in GROUP_BUILTIN_NAMES:
-                continue
-            candidates.append((name, info))
-        if not candidates:
-            return "", {}, "未找到可用的 Selector 策略组"
-        candidates.sort(key=lambda item: -len(item[1].get("all") or []))
-        name, info = candidates[0]
-        return name, info, None
+        return pick_selector_group(proxies, group_override or self.selector_group)
 
     @staticmethod
     def _tun_enabled(configs: Any) -> bool:
@@ -683,18 +902,72 @@ class ProxyGuard:
 
             group = ""
             current = ""
+            current_selector = ""
+            current_region = ""
+            current_status = "unknown"
+            current_latency_ms: int | None = None
+            selection_mode = "unknown"
+            regions: list[dict[str, Any]] = []
             node_count = 0
             group_error: str | None = None
             if api_ok and self._client is not None:
                 try:
                     proxies = self._client.get_proxies()
                     group, info, group_error = self._pick_group(proxies)
-                    if group and isinstance(info, dict):
-                        current = str(info.get("now") or "")
-                        nodes = info.get("all") or []
-                        node_count = sum(
-                            1 for node in nodes if isinstance(node, str) and is_candidate_node(node)
+                    if group:
+                        root_group = (
+                            self.selector_group
+                            or (PROXY_GROUP_NAME if PROXY_GROUP_NAME in proxies else group)
                         )
+                        selection = resolve_selection(proxies, root_group)
+                        group = selection.group or group
+                        current = selection.actual_node
+                        current_selector = selection.current
+                        current_region = selection.region
+                        selection_mode = selection.selection_mode
+                    node_names: list[str] = []
+                    for name, item in proxies.items():
+                        if not isinstance(item, dict) or item.get("type") in _SELECTOR_TYPES:
+                            continue
+                        if isinstance(name, str) and is_candidate_node(name) and name not in node_names:
+                            node_names.append(name)
+                    node_count = len(node_names)
+                    try:
+                        delays = self.storage.latest_node_delays(now - 24 * 3600 * 1000)
+                    except Exception:  # noqa: BLE001
+                        delays = {}
+                    latest = delays.get(current)
+                    if latest is not None:
+                        delay = int(latest["delay_ms"])
+                        current_latency_ms = delay if delay > 0 else None
+                        if selection_mode == "direct":
+                            current_status = "direct"
+                        elif 0 < delay <= self.latency_threshold_ms:
+                            current_status = "online"
+                        else:
+                            current_status = "offline"
+                    elif selection_mode == "direct":
+                        current_status = "direct"
+                    elif api_ok and online:
+                        current_status = "online"
+                    by_region: dict[str, dict[str, Any]] = {}
+                    for name in node_names:
+                        region = node_region(name)
+                        if not region:
+                            continue
+                        entry = by_region.setdefault(
+                            region, {"region": region, "count": 0, "ok_count": 0, "best_ms": None}
+                        )
+                        entry["count"] += 1
+                        sample = delays.get(name)
+                        if sample is not None and 0 < int(sample["delay_ms"]) <= self.latency_threshold_ms:
+                            delay = int(sample["delay_ms"])
+                            entry["ok_count"] += 1
+                            if entry["best_ms"] is None or delay < entry["best_ms"]:
+                                entry["best_ms"] = delay
+                    regions = sorted(
+                        by_region.values(), key=lambda item: (-item["ok_count"], item["region"])
+                    )
                 except Exception as exc:  # noqa: BLE001
                     api_ok = False
                     self._client = None
@@ -730,6 +1003,13 @@ class ProxyGuard:
                 "mixed_port": port,
                 "selector_group": group,
                 "current_node": current,
+                "current_selector": current_selector,
+                "current_region": current_region,
+                "current_status": current_status,
+                "current_latency_ms": current_latency_ms,
+                "selection_mode": selection_mode,
+                "preferred_region": self.preferred_region,
+                "regions": regions,
                 "node_count": node_count,
                 "suppressed": self._suppressed,
                 "error": group_error or api_error,
@@ -813,6 +1093,160 @@ class ProxyGuard:
                 )
             return {"checked_at": checked_at, "group": group, "nodes": summary_nodes}
 
+    # ------------------------------------------------------------------
+    # 节点选择与优先地区
+    # ------------------------------------------------------------------
+
+    def _require_client(self) -> Any:
+        api_ok, _configs, error = self._probe_api()
+        if not api_ok or self._client is None:
+            raise GuardError(error or "无法连接 Clash 控制接口", code="api_unavailable")
+        return self._client
+
+    @staticmethod
+    def _real_nodes(proxies: dict[str, Any]) -> list[str]:
+        nodes: list[str] = []
+        for name, info in proxies.items():
+            if not isinstance(name, str) or not isinstance(info, dict):
+                continue
+            if info.get("type") in _SELECTOR_TYPES:
+                continue
+            if is_candidate_node(name) and name not in nodes:
+                nodes.append(name)
+        return nodes
+
+    def _delay_map(self) -> dict[str, dict[str, Any]]:
+        try:
+            return self.storage.latest_node_delays(int(self._clock() * 1000) - 24 * 3600 * 1000)
+        except Exception:  # noqa: BLE001
+            return {}
+
+    def _rank_nodes(self, names: list[str], delays: dict[str, dict[str, Any]]) -> list[str]:
+        threshold = self.latency_threshold_ms
+
+        def key(name: str) -> tuple[int, int, str]:
+            sample = delays.get(name)
+            delay = int(sample["delay_ms"]) if sample is not None else None
+            if delay is not None and 0 < delay <= threshold:
+                return (0, delay, name)
+            if delay is None:
+                return (1, 10**9, name)
+            return (2, 10**9, name)
+
+        return sorted(names, key=key)
+
+    def _set_selected_node(
+        self, client: Any, proxies: dict[str, Any], node: str
+    ) -> dict[str, Any]:
+        group, need_parent = selector_group_for_node(proxies, node)
+        if not group:
+            raise GuardError(f"当前策略组中没有节点「{node}」", code="node_not_found")
+        if need_parent:
+            client.select_proxy(PROXY_GROUP_NAME, MANUAL_GROUP_NAME)
+        client.select_proxy(group, node)
+        return {"group": group, "node": node, "region": node_region(node) or None}
+
+    def select_node(self, node: str) -> dict[str, Any]:
+        """手动选中具体节点（自动确保总代理指向可承载该节点的 Selector）。"""
+        name = str(node or "").strip()
+        if not name:
+            raise GuardError("请选择要切换的节点", code="bad_node")
+        client = self._require_client()
+        proxies = client.get_proxies()
+        if name not in self._real_nodes(proxies):
+            raise GuardError(f"当前策略组中没有可用节点「{name}」", code="node_not_found")
+        result = self._set_selected_node(client, proxies, name)
+        self._record_selection("select_node", result)
+        self.request_check()
+        return result
+
+    def select_region(self, region: str) -> dict[str, Any]:
+        """按国家/地区手动选择：挑该地区延迟最低的可用节点。"""
+        canonical = str(region or "").strip()
+        if canonical not in _REGION_CANONICAL:
+            raise GuardError(f"未知地区「{canonical}」", code="bad_region")
+        client = self._require_client()
+        proxies = client.get_proxies()
+        nodes = [n for n in self._real_nodes(proxies) if node_region(n) == canonical]
+        if not nodes:
+            raise GuardError(f"当前订阅中暂无「{canonical}」节点", code="region_empty")
+        delays = self._delay_map()
+        best = self._rank_nodes(nodes, delays)[0]
+        result = self._set_selected_node(client, proxies, best)
+        result["region"] = canonical
+        result["fallback"] = delays.get(best) is None
+        self._record_selection("select_region", result)
+        self.request_check()
+        return result
+
+    def restore_auto(self) -> dict[str, Any]:
+        """恢复 mihomo 自动选择（若设置了优先地区，则按优先地区自动选点）。"""
+        client = self._require_client()
+        proxies = client.get_proxies()
+        group, info, _error = pick_selector_group(proxies, PROXY_GROUP_NAME)
+        if not group:
+            group, info, _error = pick_selector_group(proxies, "")
+        if group and isinstance(info, dict) and AUTO_GROUP_NAME in (info.get("all") or []):
+            client.select_proxy(group, AUTO_GROUP_NAME)
+        self._record_selection("restore_auto", {"group": group, "node": AUTO_GROUP_NAME})
+        if self.preferred_region:
+            self.apply_preferred_region(force=True)
+        self.request_check()
+        return {"group": group, "node": AUTO_GROUP_NAME, "preferred_region": self.preferred_region}
+
+    def set_preferred_region(self, region: str) -> dict[str, Any]:
+        """设置自动选择优先地区，立即写入 config.json 并生效。"""
+        canonical = str(region or "").strip()
+        if canonical and canonical not in _REGION_CANONICAL:
+            raise GuardError(f"不支持的优先地区「{canonical}」", code="bad_region")
+        update_proxy_preference(self.settings.config_path, canonical)
+        self.preferred_region = canonical
+        proxy_cfg = dict(self.settings.proxy or {})
+        proxy_cfg["preferred_region"] = canonical
+        self.settings.proxy = proxy_cfg
+        if not canonical:
+            result: dict[str, Any] = {"preferred_region": "", "fallback": True}
+            result.update(self.restore_auto())
+            return result
+        applied = self.apply_preferred_region(force=True)
+        return applied or {"preferred_region": canonical, "fallback": True}
+
+    def apply_preferred_region(self, *, force: bool = False) -> dict[str, Any] | None:
+        """优先地区自动选点：出口地区不符时切到该地区最快可用节点；无可用节点则回退。"""
+        region = self.preferred_region
+        if not region:
+            return None
+        client = self._require_client()
+        proxies = client.get_proxies()
+        selection = resolve_selection(proxies)
+        if not force and selection.region == region and selection.selection_mode != "auto":
+            return None
+        nodes = [n for n in self._real_nodes(proxies) if node_region(n) == region]
+        if not nodes:
+            return {"preferred_region": region, "fallback": True, "reason": "no_region_nodes"}
+        delays = self._delay_map()
+        ranked = self._rank_nodes(nodes, delays)
+        best = ranked[0]
+        sample = delays.get(best)
+        if sample is not None and not (0 < int(sample["delay_ms"]) <= self.latency_threshold_ms):
+            # 该地区所有已测节点均不可用，回退到内核自动选择
+            return {"preferred_region": region, "fallback": True, "reason": "no_healthy_node"}
+        if not force and selection.actual_node == best and selection.selection_mode != "auto":
+            return None
+        result = self._set_selected_node(client, proxies, best)
+        result.update({"preferred_region": region, "fallback": sample is None})
+        self._record_selection("auto_region", result)
+        self.request_check()
+        return result
+
+    def _record_selection(self, kind: str, detail: dict[str, Any]) -> None:
+        try:
+            self.storage.add_guard_event(
+                kind, True, "ok", f"已选择节点 {detail.get('node') or '—'}", detail
+            )
+        except Exception:  # noqa: BLE001
+            logger.debug("记录节点选择事件失败", exc_info=False)
+
     def _maybe_sample_delays(self) -> None:
         if not self.enabled or self.delay_sample_interval <= 0:
             return
@@ -827,6 +1261,11 @@ class ProxyGuard:
             self.sample_delays()
         except Exception:  # noqa: BLE001
             logger.warning("节点延迟采样失败", exc_info=False)
+        if self.preferred_region:
+            try:
+                self.apply_preferred_region()
+            except Exception:  # noqa: BLE001
+                logger.warning("按优先地区自动选点失败", exc_info=False)
 
     def _loop_sample(self) -> None:
         with self._state_lock:

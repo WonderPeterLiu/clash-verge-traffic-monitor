@@ -32,11 +32,15 @@ def sub(name: str = "测试订阅", url: str = "https://example.test/sub.yaml") 
 
 class PortTests(unittest.TestCase):
     def test_find_mixed_port_skips_occupied(self) -> None:
+        # 动态取起始端口，避免与本机正在运行的托管内核争用固定端口
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+            probe.bind(("127.0.0.1", 0))
+            start = min(probe.getsockname()[1], 65500)
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as blocker:
-            blocker.bind(("127.0.0.1", MIXED_PORT_START))
+            blocker.bind(("127.0.0.1", start))
             blocker.listen(1)
-            port = find_mixed_port()
-        self.assertEqual(port, MIXED_PORT_START + 1)
+            port = find_mixed_port(start, 2)
+        self.assertEqual(port, start + 1)
 
     def test_find_mixed_port_invalid_start(self) -> None:
         with self.assertRaises(ConfigError):

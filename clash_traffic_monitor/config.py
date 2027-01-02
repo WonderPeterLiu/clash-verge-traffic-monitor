@@ -11,6 +11,7 @@ import json
 import logging
 import os
 import sys
+import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -53,6 +54,7 @@ CONFIG_FILE_KEYS = {
 PROXY_DEFAULTS: dict[str, Any] = {
     "mode": "attached",  # attached：依附 Clash Verge；managed：本工具托管 mihomo 内核
     "kernel_path": "",  # 手动指定的内核路径；空表示按需下载到数据目录 kernel/bin/
+    "preferred_region": "",  # 自动选择优先地区（如日本、美国）；空表示不限
 }
 
 # 代理守护默认设置；可通过 config.json 的 guard 块覆盖。
@@ -324,6 +326,10 @@ def _validate_proxy_config(raw: Any, config_path: Path) -> dict[str, Any]:
     if not isinstance(kernel_path, str):
         raise ConfigError(f"配置项 proxy.kernel_path 必须是字符串：{config_path}")
     result["kernel_path"] = kernel_path.strip()
+    preferred_region = raw.get("preferred_region", PROXY_DEFAULTS["preferred_region"])
+    if not isinstance(preferred_region, str):
+        raise ConfigError(f"配置项 proxy.preferred_region 必须是字符串：{config_path}")
+    result["preferred_region"] = preferred_region.strip()
     return result
 
 
@@ -518,6 +524,38 @@ def load_app_config(config_path: Path | None, *, must_exist: bool = False) -> di
     except json.JSONDecodeError as exc:
         raise ConfigError(f"应用配置文件不是合法 JSON（第 {exc.lineno} 行）：{path}") from exc
     return _validate_app_config(raw, path.resolve())
+
+
+def update_proxy_preference(config_path: Path | None, preferred_region: str) -> None:
+    """原地更新 config.json 的 proxy.preferred_region，保留其余配置不变。"""
+    path = Path(config_path).expanduser() if config_path is not None else default_data_dir() / "config.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    raw: dict[str, Any] = {}
+    if path.exists():
+        try:
+            loaded = json.loads(path.read_text(encoding="utf-8") or "{}")
+            if not isinstance(loaded, dict):
+                raise ConfigError(f"应用配置文件顶层必须是对象：{path}")
+            raw = loaded
+        except (OSError, json.JSONDecodeError) as exc:
+            raise ConfigError(f"无法读取应用配置文件 {path}：{exc}") from exc
+    proxy = dict(raw.get("proxy") or {})
+    proxy["preferred_region"] = str(preferred_region or "").strip()
+    _validate_proxy_config(proxy, path.resolve())
+    raw["proxy"] = proxy
+    fd, tmp_name = tempfile.mkstemp(dir=str(path.parent), prefix=f".{path.name}.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            json.dump(raw, handle, ensure_ascii=False, indent=2)
+            handle.write("\n")
+        os.chmod(tmp_name, 0o600)
+        os.replace(tmp_name, path)
+    except BaseException:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
 
 
 def resolve_settings(args: Any | None = None) -> MonitorSettings:

@@ -627,12 +627,14 @@ class ProxyConfigTests(unittest.TestCase):
     def test_valid_managed_block_normalized(self) -> None:
         self.write({"proxy": {"mode": " managed ", "kernel_path": " /opt/mihomo "}})
         cfg = load_app_config(self.path)
-        self.assertEqual(cfg["proxy"], {"mode": "managed", "kernel_path": "/opt/mihomo"})
+        self.assertEqual(
+            cfg["proxy"], {"mode": "managed", "kernel_path": "/opt/mihomo", "preferred_region": ""}
+        )
 
     def test_attached_mode_accepted(self) -> None:
         self.write({"proxy": {"mode": "attached"}})
         cfg = load_app_config(self.path)
-        self.assertEqual(cfg["proxy"], {"mode": "attached", "kernel_path": ""})
+        self.assertEqual(cfg["proxy"], {"mode": "attached", "kernel_path": "", "preferred_region": ""})
 
     def test_invalid_mode_rejected(self) -> None:
         self.write({"proxy": {"mode": "fork"}})
@@ -655,7 +657,9 @@ class ProxyConfigTests(unittest.TestCase):
             os.environ, {"CVTM_CONFIG": str(self.path), "CVTM_DATA_DIR": str(self.dir / "data")}, clear=False
         ):
             settings = resolve_settings(None)
-        self.assertEqual(settings.proxy, {"mode": "managed", "kernel_path": ""})
+        self.assertEqual(
+            settings.proxy, {"mode": "managed", "kernel_path": "", "preferred_region": ""}
+        )
 
 
 if __name__ == "__main__":

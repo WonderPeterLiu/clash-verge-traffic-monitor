@@ -6,6 +6,7 @@ import tempfile
 import threading
 import unittest
 from pathlib import Path
+from typing import Any
 
 from clash_traffic_monitor.config import MonitorSettings
 from clash_traffic_monitor.guard import GuardError, default_proxy_status
@@ -44,6 +45,26 @@ class FakeGuard:
         self.check_calls = 0
         self.started: list[tuple[str, bool, str]] = []
         self.error: GuardError | None = None
+        self.selection_calls: list[tuple[str, Any]] = []
+        self.preference_calls: list[str] = []
+
+    def select_node(self, node: str) -> dict:
+        if node == "不存在":
+            raise GuardError("没有该节点", code="node_not_found")
+        self.selection_calls.append(("node", node))
+        return {"node": node, "region": "日本"}
+
+    def select_region(self, region: str) -> dict:
+        self.selection_calls.append(("region", region))
+        return {"node": "日本03", "region": region}
+
+    def restore_auto(self) -> dict:
+        self.selection_calls.append(("auto", ""))
+        return {"node": "自动选择"}
+
+    def set_preferred_region(self, region: str) -> dict:
+        self.preference_calls.append(region)
+        return {"preferred_region": region}
 
     def status(self, include_events: bool = True) -> dict:
         payload = json.loads(json.dumps(self.status_payload))
@@ -498,6 +519,64 @@ class GuardPolicyWebTests(ProxyWebBase):
     def test_policy_other_methods_405(self) -> None:
         status, _, _ = self.raw_request("GET", "/api/guard/policy")
         self.assertIn(status, (404, 405))
+
+
+class ProxySelectionWebTests(ProxyWebBase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.start_server()
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        cls.stop_server()
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.guard.selection_calls = []
+        self.guard.preference_calls = []
+
+    def post_path(self, path: str, payload: dict, *, headers: dict[str, str] | None = None) -> tuple[int, dict]:
+        body = json.dumps(payload).encode("utf-8")
+        status, _, raw = self.raw_request(
+            "POST", path, body=body, headers=self.action_headers() if headers is None else headers
+        )
+        return status, json.loads(raw.decode("utf-8")) if raw else {}
+
+    def test_select_node_region_auto(self) -> None:
+        status, data = self.post_path("/api/proxy/select", {"node": "日本03"})
+        self.assertEqual(status, 200)
+        self.assertTrue(data["ok"])
+        self.assertEqual(data["region"], "日本")
+        status, data = self.post_path("/api/proxy/select", {"region": "美国"})
+        self.assertEqual(status, 200)
+        self.assertEqual(self.guard.selection_calls, [("node", "日本03"), ("region", "美国")])
+        status, _ = self.post_path("/api/proxy/select", {"auto": True})
+        self.assertEqual(status, 200)
+        status, data = self.post_path("/api/proxy/select", {"node": "不存在"})
+        self.assertEqual(status, 404)
+        self.assertEqual(data["code"], "node_not_found")
+        status, _ = self.post_path("/api/proxy/select", {})
+        self.assertEqual(status, 400)
+
+    def test_preference_endpoint(self) -> None:
+        status, data = self.post_path("/api/proxy/preference", {"preferred_region": "日本"})
+        self.assertEqual(status, 200)
+        self.assertEqual(data["preferred_region"], "日本")
+        self.assertEqual(self.guard.preference_calls, ["日本"])
+        status, _ = self.post_path(
+            "/api/proxy/preference",
+            {"preferred_region": "日本"},
+            headers={
+                "X-CVTM-Token": self.token,
+                "Content-Type": "application/json",
+                "Origin": "https://evil.test",
+            },
+        )
+        self.assertEqual(status, 403)  # 非法 Origin
+        status, _ = self.post_path(
+            "/api/proxy/preference", {"preferred_region": "日本"}, headers={"Content-Type": "application/json"}
+        )
+        self.assertEqual(status, 403)  # 缺少 token
 
 
 if __name__ == "__main__":

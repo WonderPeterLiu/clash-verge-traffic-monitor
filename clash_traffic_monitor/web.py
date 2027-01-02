@@ -25,8 +25,8 @@ from .analytics import (
     render_report_markdown,
     resolve_filters,
 )
-from .config import GUARD_DEFAULTS, GUARD_POLICY_DEFAULTS, MonitorSettings, __version__
-from .guard import GuardError, default_proxy_status
+from .config import GUARD_DEFAULTS, GUARD_POLICY_DEFAULTS, ConfigError, MonitorSettings, __version__
+from .guard import GuardError, default_proxy_status, node_region
 from .notifications import AlertCenter
 from .profiles import ProfilesError
 from .storage import NODE_DELAY_RETENTION_DAYS, Storage, StorageError
@@ -221,6 +221,9 @@ def build_proxy_delays(
     stored = stored if isinstance(stored, dict) else {}
     group = str(stored.get("selector_group") or "")
     current = str(stored.get("current_node") or "")
+    current_region = str(stored.get("current_region") or "") or (node_region(current) if current else "")
+    preferred_region = str(stored.get("preferred_region") or "")
+    selection_mode = str(stored.get("selection_mode") or "unknown")
 
     entries: dict[str, dict[str, Any]] = {}
     with storage.reading() as conn:
@@ -240,6 +243,7 @@ def build_proxy_delays(
             avg_value = row["avg_ms"]
             entries[name] = {
                 "name": name,
+                "region": node_region(name) or "",
                 "group": "",
                 "is_current": bool(current and name == current),
                 "latest_ms": -1,
@@ -314,6 +318,9 @@ def build_proxy_delays(
         "latency_threshold_ms": threshold,
         "group": group,
         "current_node": current,
+        "current_region": current_region,
+        "preferred_region": preferred_region,
+        "selection_mode": selection_mode,
         "nodes": nodes,
         "generated_at": now,
     }
@@ -645,6 +652,53 @@ class DashboardHandler(BaseHTTPRequestHandler):
             return
         self._json(202, {"accepted": True, "action": action})
 
+    def _handle_proxy_select(self) -> None:
+        data, status, error = self._validate_write_request()
+        if data is None:
+            self._json(status, {"error": error or "请求体无效"})
+            return
+        guard = self.server.guard
+        if guard is None:
+            self._json(503, {"error": "代理守护未在运行，请使用 run 或 app 命令启动"})
+            return
+        if not isinstance(data, dict):
+            self._json(400, {"error": "请求体必须是 JSON 对象", "code": "bad_params"})
+            return
+        try:
+            if data.get("auto") is True:
+                result = guard.restore_auto()
+            elif isinstance(data.get("node"), str) and data["node"].strip():
+                result = guard.select_node(data["node"].strip())
+            elif isinstance(data.get("region"), str) and data["region"].strip():
+                result = guard.select_region(data["region"].strip())
+            else:
+                self._json(400, {"error": "请指定 node、region 或 auto=true", "code": "bad_params"})
+                return
+        except GuardError as exc:
+            code = 404 if exc.code == "node_not_found" else 400
+            self._json(code, {"error": str(exc), "code": exc.code})
+            return
+        self._json(200, {"ok": True, **result})
+
+    def _handle_proxy_preference(self) -> None:
+        data, status, error = self._validate_write_request()
+        if data is None:
+            self._json(status, {"error": error or "请求体无效"})
+            return
+        guard = self.server.guard
+        if guard is None:
+            self._json(503, {"error": "代理守护未在运行，请使用 run 或 app 命令启动"})
+            return
+        if not isinstance(data, dict) or not isinstance(data.get("preferred_region"), str):
+            self._json(400, {"error": "preferred_region 必须是字符串", "code": "bad_params"})
+            return
+        try:
+            result = guard.set_preferred_region(data["preferred_region"])
+        except (GuardError, ConfigError) as exc:
+            self._json(400, {"error": str(exc), "code": "bad_region"})
+            return
+        self._json(200, {"ok": True, **result})
+
     def _handle_guard_policy(self) -> None:
         data, status, error = self._validate_write_request()
         if data is None:
@@ -753,7 +807,13 @@ class DashboardHandler(BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:  # noqa: N802
         parsed = urlsplit(self.path)
-        if parsed.path not in ("/api/proxy/action", "/api/subscriptions/action", "/api/guard/policy"):
+        if parsed.path not in (
+            "/api/proxy/action",
+            "/api/proxy/select",
+            "/api/proxy/preference",
+            "/api/subscriptions/action",
+            "/api/guard/policy",
+        ):
             self._method_not_allowed()
             return
         try:
@@ -761,6 +821,10 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 self._handle_subscription_action()
             elif parsed.path == "/api/guard/policy":
                 self._handle_guard_policy()
+            elif parsed.path == "/api/proxy/select":
+                self._handle_proxy_select()
+            elif parsed.path == "/api/proxy/preference":
+                self._handle_proxy_preference()
             else:
                 self._handle_proxy_action()
         except StorageError as exc:
