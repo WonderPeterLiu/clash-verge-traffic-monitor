@@ -15,7 +15,7 @@ from logging.handlers import RotatingFileHandler
 from pathlib import Path
 from typing import Any, Sequence
 
-from .analytics import Analytics, AnalyticsError, resolve_filters
+from .analytics import Analytics, AnalyticsError, render_report_csv, render_report_markdown, resolve_filters
 from . import autostart as autostart_mod
 from .clash_api import ClashAPIError, ClashClient
 from .collector import Collector
@@ -34,6 +34,7 @@ from .profiles import ProfilesService
 from .storage import Storage, StorageError, StorageStats
 from .subscriptions import load_subscription_index
 from .system_control import MacSystemController
+from .update_check import UpdateChecker
 from .web import WebServerError, create_server, dashboard_url, format_dashboard_url
 
 logger = logging.getLogger(__name__)
@@ -152,6 +153,17 @@ def build_parser() -> argparse.ArgumentParser:
     p_export.add_argument("--sort", default="time", help="排序字段：time / upload / download / total（默认 time）")
     p_export.add_argument("--order", default="desc", help="排序方向：asc / desc（默认 desc）")
     p_export.add_argument("-o", "--output", metavar="FILE", default="-", help="输出 CSV 文件；默认输出到标准输出")
+
+    p_report = sub.add_parser("report", help="生成日报 / 周报（自然日或自然周汇总，可输出 Markdown / CSV / JSON）")
+    _add_common_args(p_report)
+    p_report.add_argument("--period", choices=("day", "week"), default="day", help="day 日报（默认）/ week 周报（周一起始）")
+    p_report.add_argument("--date", metavar="YYYY-MM-DD", help="基准日期（默认今天，按本地时区）")
+    p_report.add_argument("--top", type=int, default=5, metavar="N", help="应用 / 网站 / 节点 TopN 条数（1-20，默认 5）")
+    p_report.add_argument("--format", choices=("md", "csv", "json"), default="md", help="输出格式（默认 md）")
+    p_report.add_argument("-o", "--output", metavar="FILE", default="-", help="输出文件；默认输出到标准输出")
+
+    p_check_update = sub.add_parser("check-update", help="检查 GitHub 最新 Release 是否有新版本（只提示，不自动替换）")
+    _add_common_args(p_check_update, clash=False)
 
     p_launchd = sub.add_parser("launchd", help="开机自启：安装 / 卸载 / 查看状态（macOS LaunchAgent）")
     launchd_sub = p_launchd.add_subparsers(dest="launchd_action")
@@ -940,6 +952,60 @@ def cmd_export(settings: MonitorSettings, args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_report(settings: MonitorSettings, args: argparse.Namespace) -> int:
+    storage = Storage(settings.db_path)
+    try:
+        analytics = Analytics(storage)
+        report = analytics.report(args.period, args.date, args.top)
+    finally:
+        storage.close()
+    prefix = ""
+    if args.format == "json":
+        text = json.dumps(report, ensure_ascii=False, indent=2) + "\n"
+    elif args.format == "md":
+        text = render_report_markdown(report)
+    else:
+        text = render_report_csv(report)
+        prefix = "\ufeff"
+    output = args.output or "-"
+    if output == "-":
+        sys.stdout.write(prefix + text)
+        sys.stdout.flush()
+    else:
+        target = Path(output).expanduser()
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(prefix + text, encoding="utf-8")
+        label = "流量周报" if args.period == "week" else "流量日报"
+        print(f"已生成{label}（{report['label']}）：{target}", file=sys.stderr)
+    return 0
+
+
+def cmd_check_update(settings: MonitorSettings) -> int:
+    storage = Storage(settings.db_path)
+    try:
+        checker = UpdateChecker(settings, storage)
+        result = checker.check(force=True)
+    finally:
+        storage.close()
+    if result.get("disabled"):
+        print("更新检查已关闭（update_check.enabled=false）。")
+        return 0
+    if not result.get("ok"):
+        print(f"检查更新失败：{result.get('error') or '网络不可用'}")
+        return 1
+    current = result.get("current")
+    latest = result.get("latest")
+    if result.get("has_update"):
+        print(f"发现新版本：v{latest}（当前 v{current}）")
+        if result.get("published_at"):
+            print(f"  发布时间：{result['published_at']}")
+        if result.get("url"):
+            print(f"  下载地址：{result['url']}")
+    else:
+        print(f"当前已是最新版本：v{current}（最新 v{latest}）。")
+    return 0
+
+
 # ---------------------------------------------------------------------------
 # 入口
 # ---------------------------------------------------------------------------
@@ -980,6 +1046,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             return cmd_doctor(settings)
         if args.command == "export":
             return cmd_export(settings, args)
+        if args.command == "report":
+            return cmd_report(settings, args)
+        if args.command == "check-update":
+            return cmd_check_update(settings)
         parser.print_help()
         return 2
     except (ConfigError, StorageError, WebServerError, AnalyticsError) as exc:

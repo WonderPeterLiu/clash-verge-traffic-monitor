@@ -16,12 +16,21 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, urlsplit
 
-from .analytics import Analytics, AnalyticsError, local_timezone, parse_limit, resolve_filters
+from .analytics import (
+    Analytics,
+    AnalyticsError,
+    local_timezone,
+    parse_limit,
+    render_report_csv,
+    render_report_markdown,
+    resolve_filters,
+)
 from .config import GUARD_DEFAULTS, GUARD_POLICY_DEFAULTS, MonitorSettings, __version__
 from .guard import GuardError, default_proxy_status
 from .notifications import AlertCenter
 from .profiles import ProfilesError
 from .storage import Storage, StorageError
+from .update_check import UpdateChecker
 
 logger = logging.getLogger(__name__)
 
@@ -199,6 +208,7 @@ class MonitorHTTPServer(ThreadingHTTPServer):
         profiles: Any | None = None,
         alerts: Any | None = None,
         csrf_token: str | None = None,
+        updates: Any | None = None,
     ):
         self.analytics = analytics
         self.storage = storage
@@ -207,6 +217,7 @@ class MonitorHTTPServer(ThreadingHTTPServer):
         self.guard = guard
         self.profiles = profiles
         self.alerts = alerts or AlertCenter(settings, storage)
+        self.updates = updates or UpdateChecker(settings, storage)
         self.csrf_token = csrf_token or secrets.token_urlsafe(24)
         super().__init__(server_address, handler_cls)
 
@@ -291,6 +302,9 @@ class DashboardHandler(BaseHTTPRequestHandler):
             if path == "/api/notifications":
                 self._json(200, self._notifications_payload())
                 return
+            if path == "/api/update":
+                self._json(200, self.server.updates.check())
+                return
             if path == "/api/options":
                 self._json(200, self.server.analytics.options())
                 return
@@ -315,6 +329,31 @@ class DashboardHandler(BaseHTTPRequestHandler):
                     self.server.analytics.details(self._filters(params), page, page_size, sort, order),
                 )
                 return
+            if path == "/api/report":
+                kind = self._first(params, "kind") or "day"
+                anchor = self._first(params, "date") or self._first(params, "anchor")
+                top = parse_limit(self._first(params, "top"), 5, 20, "top")
+                report = self.server.analytics.report(kind, anchor, top)
+                fmt = (self._first(params, "format") or "json").lower()
+                if fmt == "json":
+                    self._json(200, report)
+                    return
+                if fmt in ("md", "csv"):
+                    if fmt == "md":
+                        body = render_report_markdown(report).encode("utf-8")
+                        content_type = "text/markdown; charset=utf-8"
+                    else:
+                        body = ("\ufeff" + render_report_csv(report)).encode("utf-8")
+                        content_type = "text/csv; charset=utf-8"
+                    filename = f"clash-traffic-report-{report['label']}.{fmt}"
+                    self._send(
+                        200,
+                        body,
+                        content_type,
+                        extra_headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+                    )
+                    return
+                raise AnalyticsError(f"不支持的报表格式：{fmt}（仅支持 json / md / csv）")
             if path == "/api/export.csv":
                 sort = self._first(params, "sort") or "time"
                 order = self._first(params, "order") or "desc"

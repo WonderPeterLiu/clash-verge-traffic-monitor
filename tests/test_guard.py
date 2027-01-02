@@ -34,9 +34,11 @@ class FakeClient:
         current: str = "日本03",
         nodes: list[str] | None = None,
         delays: dict[str, int] | None = None,
+        tun_enable: bool = False,
     ) -> None:
         self.api_down = api_down
         self.mixed_port = mixed_port
+        self.tun_enable = tun_enable
         self.group = group
         self.nodes = list(DEFAULT_NODES if nodes is None else nodes)
         self.group_now = {"GLOBAL": "宝妈云", group: current}
@@ -60,7 +62,11 @@ class FakeClient:
 
     def get_configs(self) -> dict:
         self._check()
-        return {"mixed-port": self.mixed_port, "find-process-mode": "always"}
+        return {
+            "mixed-port": self.mixed_port,
+            "find-process-mode": "always",
+            "tun": {"enable": self.tun_enable},
+        }
 
     def _proxies(self) -> dict:
         entries: dict[str, dict] = {

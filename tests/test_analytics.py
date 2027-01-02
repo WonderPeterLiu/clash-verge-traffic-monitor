@@ -14,6 +14,8 @@ from clash_traffic_monitor.analytics import (
     Filters,
     parse_limit,
     parse_time_ms,
+    render_report_csv,
+    render_report_markdown,
     resolve_filters,
 )
 from clash_traffic_monitor.models import ObservedConnection
@@ -415,6 +417,63 @@ class OptionsTests(AnalyticsTestBase):
         self.assertEqual([x["value"] for x in opts["sites"]][:2], ["weixin.qq.com", "example.com"])
         self.assertEqual(sum(x["total"] for x in opts["sites"]), 4500)
         self.assertEqual(set(opts.keys()), {"subscriptions", "nodes", "sites", "apps"})
+
+
+class ReportTests(AnalyticsTestBase):
+    def test_daily_report_totals_and_compare(self) -> None:
+        report = self.analytics.report("day", "2026-12-29")
+        self.assertEqual(report["kind"], "day")
+        self.assertEqual(report["label"], "2026-12-29")
+        self.assertEqual(report["totals"], {"upload": 1165, "download": 2420, "total": 3585, "connections": 4})
+        self.assertEqual(report["compare"]["totals"]["total"], 900)
+        self.assertEqual(report["compare"]["delta_bytes"], 2685)
+        self.assertAlmostEqual(report["compare"]["delta_ratio"], 2.9833, places=4)
+        self.assertEqual(report["subscriptions"][0]["key"], "宝妈云")
+        self.assertEqual(report["subscriptions"][0]["total"], 3550)
+        self.assertEqual(report["apps"][0]["key"], "WeChat")
+        self.assertEqual(report["apps"][0]["total"], 3000)
+        self.assertEqual(report["period"]["timezone"], "Asia/Shanghai")
+
+    def test_weekly_report_spans_monday_to_monday(self) -> None:
+        report = self.analytics.report("week", "2026-12-31")
+        self.assertEqual(report["kind"], "week")
+        self.assertEqual(report["label"], "2026-W53")
+        # 12-28 00:00 ~ 2027-01-04 00:00：c5(900) + c1..c4(3585)
+        self.assertEqual(report["totals"]["total"], 4485)
+        # 上一周仅 c6（12-20）所在周，不在 12-21~12-28 区间内 → 无上周期数据
+        self.assertEqual(report["compare"]["totals"]["total"], 0)
+        self.assertIsNone(report["compare"]["delta_ratio"])
+
+    def test_report_markdown_and_csv_render(self) -> None:
+        report = self.analytics.report("day", "2026-12-29")
+        md = render_report_markdown(report)
+        self.assertIn("# 流量日报 · 2026-12-29", md)
+        self.assertIn("较上一周期 +298.3%", md)
+        self.assertIn("## 订阅用量", md)
+        self.assertIn("| 宝妈云 |", md)
+        rows = list(csv.reader(io.StringIO(render_report_csv(report))))
+        self.assertEqual(rows[0][0], "section")
+        totals = [row for row in rows if row[0] == "totals"]
+        self.assertEqual(totals[0][4], "3585")
+        self.assertTrue(any(row[0] == "apps" and row[1] == "WeChat" for row in rows))
+        self.assertTrue(any(row[0] == "previous_totals" for row in rows))
+
+    def test_report_validation_errors(self) -> None:
+        with self.assertRaises(AnalyticsError):
+            self.analytics.report("month", "2026-12-29")
+        with self.assertRaises(AnalyticsError):
+            self.analytics.report("day", "2026/12/29")
+        with self.assertRaises(AnalyticsError):
+            self.analytics.report("day", "2026-12-29", top_n=0)
+        with self.assertRaises(AnalyticsError):
+            self.analytics.report("day", "2026-12-29", top_n=21)
+
+    def test_report_without_data_is_empty_not_error(self) -> None:
+        report = self.analytics.report("day", "2020-01-01")
+        self.assertEqual(report["totals"]["total"], 0)
+        self.assertEqual(report["apps"], [])
+        md = render_report_markdown(report)
+        self.assertIn("（无数据）", md)
 
 
 class FilterParsingTests(unittest.TestCase):

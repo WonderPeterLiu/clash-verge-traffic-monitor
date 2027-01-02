@@ -1,13 +1,17 @@
 """代理守护：检测 Clash Verge 代理状态，并在用户显式触发时执行开启 / 修复节点 / 关闭。
 
-判定与技能 clash-plus-monitor 保持一致：
+判定与技能 clash-plus-monitor 保持一致，并扩展两种“已开启”判定：
     port_listening   混合端口在监听（内核已加载配置）
     system_proxy_on  系统代理指向混合端口
     vpn_on           port_listening and system_proxy_on
+    tun_active       /configs 中 tun.enable=true 且内核正在运行（TUN 模式）
+    proxy_active     vpn_on or tun_active
     online           经代理访问 test_url 得到 204
-    ok               vpn_on and online
+    ok               proxy_active and online
 
-v1 只做监测与手动操作，不自动开启、不自动切换、不自动关闭；不修改任何 Clash 配置文件。
+默认策略由 guard.policy 控制（auto_ensure / auto_fix / 防抖 / 冷却 / 上限），
+手动关闭标记持久化到 meta（guard_manual_stop），系统状态探测异常时不执行自动动作；
+不修改任何 Clash 配置文件。
 """
 from __future__ import annotations
 
@@ -220,7 +224,12 @@ def default_proxy_status(enabled: bool = True, mixed_port: int = DEFAULT_MIXED_P
         "http_code": None,
         "latency_ms": -1,
         "vpn_on": False,
+        "tun_enabled": False,
+        "tun_active": False,
+        "proxy_active": False,
         "ok": False,
+        "degraded": False,
+        "degraded_reason": None,
         "mixed_port": int(mixed_port or DEFAULT_MIXED_PORT),
         "selector_group": "",
         "current_node": "",
@@ -320,14 +329,16 @@ class ProxyGuard:
         self._stop_event: threading.Event | None = None
         self._started = False
         self._last_level: str | None = None
-        self._suppressed = False
+        self._suppressed = self._load_manual_stop()
         self._last_action: dict[str, Any] | None = None
         self._action: dict[str, Any] | None = None
         self._file_port: int | None = None
         self._switch_history: list[float] = self._load_switch_history()
         self._bad_since: float | None = None
         self._auto_history: list[float] = []
+        self._limit_alerted_at: float | None = None
         self._snapshot: dict[str, Any] = default_proxy_status(self.enabled, self._initial_port_hint())
+        self._snapshot["suppressed"] = self._suppressed
         self._snapshot["hint"] = (
             "尚未完成首次检测。" if self.enabled else "代理守护已关闭（guard.enabled=false）。"
         )
@@ -415,6 +426,23 @@ class ProxyGuard:
         if isinstance(value, str) and value.strip().lower() == "false":
             return True
         return False
+
+    def _load_manual_stop(self) -> bool:
+        """读取持久化的「手动关闭」标记（跨重启保留 respect_manual_stop 语义）。"""
+        try:
+            return bool(self.storage.get_meta("guard_manual_stop"))
+        except StorageError:
+            return False
+
+    def _set_suppressed(self, value: bool) -> None:
+        value = bool(value)
+        self._suppressed = value
+        with self._state_lock:
+            self._snapshot["suppressed"] = value
+        try:
+            self.storage.set_meta("guard_manual_stop", value)
+        except StorageError:
+            logger.warning("保存手动关闭标记失败", exc_info=False)
 
     def _load_switch_history(self) -> list[float]:
         try:
@@ -520,17 +548,39 @@ class ProxyGuard:
         name, info = candidates[0]
         return name, info, None
 
+    @staticmethod
+    def _tun_enabled(configs: Any) -> bool:
+        if not isinstance(configs, dict):
+            return False
+        tun = configs.get("tun")
+        return bool(isinstance(tun, dict) and tun.get("enable") is True)
+
     def _classify(self, snapshot: dict[str, Any]) -> tuple[str, str, str]:
         if not self.enabled:
             return "unknown", "代理守护已关闭", "配置 guard.enabled=false，已停止检测。"
+        if snapshot.get("degraded"):
+            reason = snapshot.get("degraded_reason") or "未知错误"
+            return (
+                "unknown",
+                "监控探测异常",
+                f"系统状态探测失败（{reason}）；已暂停自动守护，请检查本机系统命令是否可用。",
+            )
         port = snapshot["mixed_port"]
         latency = snapshot["latency_ms"]
         if snapshot["ok"]:
             extra = f"（{int(latency)} ms）" if isinstance(latency, (int, float)) and latency >= 0 else ""
+            if snapshot.get("tun_active"):
+                return "ok", "代理正常", f"TUN 模式已生效，经内核联网正常{extra}。"
             return "ok", "代理正常", f"系统代理已生效，经代理联网正常{extra}。"
-        if snapshot["vpn_on"]:
+        if snapshot.get("proxy_active"):
             code = snapshot["http_code"]
             reason = f"HTTP {code}" if code else "连接失败或超时"
+            if snapshot.get("tun_active"):
+                return (
+                    "offline",
+                    "已开启但无法联网",
+                    f"TUN 模式已开启，但经内核访问测试地址失败（{reason}）。可尝试一键修复节点。",
+                )
             return (
                 "offline",
                 "已开启但无法联网",
@@ -542,7 +592,7 @@ class ProxyGuard:
         if not gui and not listening and not proxy_on:
             hint = "Clash Verge 未运行，系统代理也未指向 Clash 端口。"
         elif listening and not proxy_on:
-            hint = f"Clash 内核端口 {port} 在监听，但系统代理未指向该端口。"
+            hint = f"Clash 内核端口 {port} 在监听，但系统代理未指向该端口且未开启 TUN 模式。"
         elif proxy_on and not listening:
             hint = f"系统代理已指向 Clash 端口 {port}，但内核端口未监听。"
         elif gui and not listening and not proxy_on:
@@ -557,6 +607,8 @@ class ProxyGuard:
             now = self._now_ms()
             api_ok, configs, api_error = self._probe_api()
             port = self._resolve_port(configs)
+            degraded = False
+            degraded_reason: str | None = None
             try:
                 gui = bool(self.controller.gui_running())
                 core = bool(self.controller.core_running())
@@ -567,8 +619,13 @@ class ProxyGuard:
                 api_error = api_error or f"系统状态探测失败：{exc}"
                 gui = core = listening = False
                 services = []
+                degraded = True
+                degraded_reason = str(exc) or "未知错误"
+            tun_enabled = bool(api_ok and self._tun_enabled(configs))
             proxy_on = bool(services)
             vpn_on = bool(listening and proxy_on)
+            tun_active = bool(tun_enabled and (core or listening))
+            proxy_active = bool(vpn_on or tun_active)
 
             online = False
             http_code: int | None = None
@@ -603,7 +660,7 @@ class ProxyGuard:
                     api_error = str(exc) or "读取节点状态失败"
                     group_error = None
 
-            ok = bool(vpn_on and online)
+            ok = bool(proxy_active and online)
             snapshot: dict[str, Any] = {
                 "running": self._started,
                 "enabled": self.enabled,
@@ -622,7 +679,12 @@ class ProxyGuard:
                 "http_code": http_code,
                 "latency_ms": latency_ms,
                 "vpn_on": vpn_on,
+                "tun_enabled": tun_enabled,
+                "tun_active": tun_active,
+                "proxy_active": proxy_active,
                 "ok": ok,
+                "degraded": degraded,
+                "degraded_reason": degraded_reason,
                 "mixed_port": port,
                 "selector_group": group,
                 "current_node": current,
@@ -638,7 +700,7 @@ class ProxyGuard:
             snapshot["hint"] = hint
             snapshot["policy"] = dict(self.policy)
             if ok and self._suppressed:
-                self._suppressed = False
+                self._set_suppressed(False)
                 snapshot["suppressed"] = False
             with self._state_lock:
                 self._snapshot = snapshot
@@ -685,6 +747,8 @@ class ProxyGuard:
     def _policy_wants(self, snapshot: dict[str, Any]) -> str:
         """根据当前快照与策略判定需要的自动动作：ensure / fix / 空。"""
         policy = self.policy
+        if snapshot.get("degraded"):
+            return ""
         level = snapshot.get("level")
         if policy["auto_ensure"] and level == "off":
             if policy["respect_manual_stop"] and self._suppressed:
@@ -729,6 +793,7 @@ class ProxyGuard:
         if not kind:
             with self._state_lock:
                 self._bad_since = None
+            self._limit_alerted_at = None
             return
         with self._state_lock:
             if self._bad_since is None:
@@ -745,6 +810,7 @@ class ProxyGuard:
             if elapsed < float(policy["fix_cooldown_seconds"]):
                 return
         if len(self._auto_history) >= int(policy["max_fixes_per_hour"]):
+            self._alert_policy_limit(kind, int(policy["max_fixes_per_hour"]), now_wall)
             return
         try:
             started = self.start_action(kind, source="auto")
@@ -756,6 +822,18 @@ class ProxyGuard:
             self._auto_history.append(self._clock())
             verb = "切换节点" if kind == "fix" else "开启代理"
             logger.info("自动守护：异常持续 %.0f 秒，自动%s", stable_for, verb)
+
+    def _alert_policy_limit(self, kind: str, limit: int, now_wall: float) -> None:
+        """自动动作达到每小时上限时发一次性提醒（同一小时内不重复，避免静默放弃）。"""
+        if self._limit_alerted_at is not None and (now_wall - self._limit_alerted_at) < 3600.0:
+            return
+        self._limit_alerted_at = now_wall
+        if self.alerts is None:
+            return
+        try:
+            self.alerts.handle_guard_policy_limit(kind, limit)
+        except Exception:  # noqa: BLE001
+            logger.warning("记录自动守护上限提醒失败", exc_info=False)
 
     def update_policy(self, patch: dict[str, Any]) -> dict[str, Any]:
         """热更新守护策略（仅接受已知键，未知键忽略），返回当前策略。"""
@@ -968,16 +1046,23 @@ class ProxyGuard:
         try:
             if not self.controller.port_listening(port):
                 return False
+            if api_ok and self._tun_enabled(configs):
+                return True
             return bool(self.controller.system_proxy_services(port))
         except Exception:  # noqa: BLE001
             return False
 
     def _action_ensure(self) -> GuardActionResult:
         state = self.sample()
-        if state["vpn_on"]:
-            self._suppressed = False
-            with self._state_lock:
-                self._snapshot["suppressed"] = False
+        if state.get("degraded"):
+            return GuardActionResult(
+                False,
+                "probe_degraded",
+                "系统状态探测异常，无法确认代理状态；请检查本机系统命令后重试。",
+            )
+        if state.get("proxy_active"):
+            if self._suppressed:
+                self._set_suppressed(False)
             return GuardActionResult(True, "already_on", "代理已开启，无需操作。")
 
         if self._verge_system_proxy_disabled():
@@ -1010,15 +1095,23 @@ class ProxyGuard:
                 break
 
         final = self.sample()
-        if final["vpn_on"]:
-            self._suppressed = False
-            with self._state_lock:
-                self._snapshot["suppressed"] = False
+        if final.get("proxy_active"):
+            if self._suppressed:
+                self._set_suppressed(False)
+            if final.get("tun_active"):
+                message = "代理已开启：TUN 模式已生效，内核端口正在监听。"
+            else:
+                message = f"代理已开启：系统代理已指向 Clash 端口 {final['mixed_port']}，端口正在监听。"
             return GuardActionResult(
                 True,
                 "enabled",
-                f"代理已开启：系统代理已指向 Clash 端口 {final['mixed_port']}，端口正在监听。",
-                {"mixed_port": final["mixed_port"], "vpn_on": True, "online": final["online"]},
+                message,
+                {
+                    "mixed_port": final["mixed_port"],
+                    "vpn_on": bool(final["vpn_on"]),
+                    "tun_active": bool(final.get("tun_active")),
+                    "online": final["online"],
+                },
             )
         seconds = int(round(self.ensure_timeout_seconds))
         return GuardActionResult(
@@ -1031,10 +1124,14 @@ class ProxyGuard:
     def _action_stop(self) -> GuardActionResult:
         state = self.sample()
         port = int(state.get("mixed_port") or DEFAULT_MIXED_PORT)
+        if state.get("tun_active"):
+            return GuardActionResult(
+                False,
+                "tun_active",
+                "当前处于 TUN 模式，本程序不会修改 TUN 配置；请在 Clash Verge 中关闭 TUN 模式后再试。",
+            )
         if not state["vpn_on"] and not state["system_proxy_on"]:
-            self._suppressed = True
-            with self._state_lock:
-                self._snapshot["suppressed"] = True
+            self._set_suppressed(True)
             return GuardActionResult(True, "already_off", "代理本就处于关闭状态（系统代理未指向 Clash 端口）。")
 
         try:
@@ -1064,9 +1161,7 @@ class ProxyGuard:
 
         final = self.sample()
         if not final["vpn_on"]:
-            self._suppressed = True
-            with self._state_lock:
-                self._snapshot["suppressed"] = True
+            self._set_suppressed(True)
             suffix = "" if final["gui_running"] else "，并已退出 Clash Verge"
             return GuardActionResult(
                 True,
@@ -1116,7 +1211,7 @@ class ProxyGuard:
             return GuardActionResult(
                 False, "api_unavailable", f"Clash 控制接口不可用{detail}，无法检测或切换节点。"
             )
-        if not state["vpn_on"]:
+        if not state.get("proxy_active"):
             return GuardActionResult(False, "vpn_off", "代理未开启，请先开启代理，再修复节点。")
         client = self._client
         try:

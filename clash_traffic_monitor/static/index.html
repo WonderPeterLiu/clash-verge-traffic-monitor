@@ -96,6 +96,8 @@ body.is-loading .progress{opacity:1}
 .banner[hidden]{display:none}
 .banner-text{flex:1 1 240px;word-break:break-word}
 .banner .btn{color:var(--err);border-color:color-mix(in srgb,var(--err) 35%,transparent);background:transparent}
+.banner.info{background:var(--accent-soft);border-color:color-mix(in srgb,var(--accent) 35%,transparent);color:var(--text)}
+.banner.info .btn{color:var(--accent);border-color:color-mix(in srgb,var(--accent) 35%,transparent);text-decoration:none}
 
 /* ---------- 代理守护 ---------- */
 .proxy-panel{padding-top:13px;padding-bottom:12px}
@@ -456,6 +458,7 @@ input::placeholder{color:var(--faint)}
 
   <div class="status-line" id="statusLine" aria-live="off">正在读取采集状态…</div>
   <div class="banner" id="banner" role="alert" hidden></div>
+  <div class="banner info" id="updateBanner" role="status" aria-live="polite" hidden></div>
 
   <nav class="view-nav" id="viewNav" aria-label="视图切换">
     <button type="button" class="view-tab" data-view="monitor" aria-current="page">监控面板</button>
@@ -467,7 +470,7 @@ input::placeholder{color:var(--faint)}
   <section class="panel proxy-panel reveal" id="proxySection" aria-labelledby="proxyTitle">
     <div class="panel-head">
       <div>
-        <h2 id="proxyTitle">代理守护 <span class="sr-only">（只监测与手动操作）</span></h2>
+        <h2 id="proxyTitle">代理守护 <span class="sr-only">（状态监测、手动操作与自动策略）</span></h2>
         <div class="proxy-level unknown" id="proxyLevel" role="status" aria-live="polite"><span class="dot" aria-hidden="true"></span><span id="proxyLevelText">等待检测…</span></div>
         <div class="proxy-hint" id="proxyHint">正在读取代理状态…</div>
       </div>
@@ -629,6 +632,10 @@ input::placeholder{color:var(--faint)}
       </div>
       <button type="button" class="btn ghost" id="resetBtn">重置筛选</button>
       <span class="filter-note" id="filterNote"></span>
+      <span class="report-links" aria-label="流量报表下载" style="display:inline-flex;gap:6px;flex-wrap:wrap">
+        <a class="btn ghost" href="/api/report?kind=day&format=md" download="clash-traffic-report-day.md" style="text-decoration:none" title="下载今日流量日报（Markdown，按本地自然日）">下载日报</a>
+        <a class="btn ghost" href="/api/report?kind=week&format=md" download="clash-traffic-report-week.md" style="text-decoration:none" title="下载本周流量周报（Markdown，周一为一周起点）">下载周报</a>
+      </span>
     </div>
   </section>
 
@@ -1085,18 +1092,27 @@ input::placeholder{color:var(--faint)}
 
     if (running) {
       var port = d.mixed_port != null ? String(d.mixed_port) : '—';
+      var proxyActive = d.proxy_active != null ? !!d.proxy_active : !!d.vpn_on;
       var html = '';
-      html += proxyFact(d.gui_running ? 'ok' : 'warn', 'Clash Verge', d.gui_running ? '运行中' : '未运行');
-      html += proxyFact(d.system_proxy_on ? 'ok' : 'off', '系统代理', d.system_proxy_on ? ('已指向 ' + port) : '未指向 Clash 端口');
-      html += proxyFact(d.port_listening ? 'ok' : 'warn', '端口 ' + port, d.port_listening ? '监听中' : '未监听');
-      var onlineText = d.online ? ('正常' + (d.latency_ms != null && d.latency_ms >= 0 ? ' ' + d.latency_ms + ' ms' : '')) : (d.port_listening ? '不可用' : '未检测');
-      html += proxyFact(d.online ? 'ok' : (d.port_listening ? 'err' : 'off'), '经代理联网', onlineText);
-      html += proxyFact(d.api_listening ? 'ok' : 'warn', '控制接口', d.api_listening ? '可用' : '不可用');
-      if (d.selector_group || d.current_node) {
-        html += proxyFact(d.vpn_on ? 'ok' : 'off', '当前节点', (d.current_node || '—') + (d.selector_group ? ' · ' + d.selector_group : ''));
+      if (d.degraded) {
+        html += proxyFact('warn', '探测异常', d.degraded_reason || '系统状态探测失败');
+        $('#proxyFacts').innerHTML = html;
+      } else {
+        html += proxyFact(d.gui_running ? 'ok' : 'warn', 'Clash Verge', d.gui_running ? '运行中' : '未运行');
+        html += proxyFact(d.system_proxy_on ? 'ok' : 'off', '系统代理', d.system_proxy_on ? ('已指向 ' + port) : '未指向 Clash 端口');
+        html += proxyFact(d.port_listening ? 'ok' : 'warn', '端口 ' + port, d.port_listening ? '监听中' : '未监听');
+        if (d.tun_enabled || d.tun_active) {
+          html += proxyFact(d.tun_active ? 'ok' : 'warn', 'TUN 模式', d.tun_active ? '已生效' : '已开启但未生效');
+        }
+        var onlineText = d.online ? ('正常' + (d.latency_ms != null && d.latency_ms >= 0 ? ' ' + d.latency_ms + ' ms' : '')) : (d.port_listening ? '不可用' : '未检测');
+        html += proxyFact(d.online ? 'ok' : (d.port_listening ? 'err' : 'off'), '经代理联网', onlineText);
+        html += proxyFact(d.api_listening ? 'ok' : 'warn', '控制接口', d.api_listening ? '可用' : '不可用');
+        if (d.selector_group || d.current_node) {
+          html += proxyFact(proxyActive ? 'ok' : 'off', '当前节点', (d.current_node || '—') + (d.selector_group ? ' · ' + d.selector_group : ''));
+        }
+        if (d.suppressed) html += proxyFact('warn', '手动关闭', '已暂停自动开启');
+        $('#proxyFacts').innerHTML = html;
       }
-      if (d.suppressed) html += proxyFact('warn', '手动关闭', '不会自动重开');
-      $('#proxyFacts').innerHTML = html;
     } else {
       $('#proxyFacts').innerHTML = '';
     }
@@ -1125,15 +1141,16 @@ input::placeholder{color:var(--faint)}
     var fixBtn = $('#proxyFixBtn');
     var stopBtn = $('#proxyStopBtn');
     var armed = Date.now() < stopArmedUntil;
+    var proxyActive = d.proxy_active != null ? !!d.proxy_active : !!d.vpn_on;
     checkBtn.disabled = !running || busy;
     checkBtn.textContent = busy && action.kind === 'check' ? '检测中…' : '重新检测';
-    ensureBtn.hidden = !(running && !d.vpn_on);
+    ensureBtn.hidden = !(running && !proxyActive);
     ensureBtn.disabled = busy;
     ensureBtn.textContent = busy && action.kind === 'ensure' ? '正在开启…' : '开启代理';
-    fixBtn.hidden = !(running && d.vpn_on && (!d.online || level === 'offline'));
+    fixBtn.hidden = !(running && proxyActive && (!d.online || level === 'offline'));
     fixBtn.disabled = busy;
     fixBtn.textContent = busy && action.kind === 'fix' ? '正在修复…' : '一键修复';
-    stopBtn.hidden = !(running && (d.vpn_on || d.system_proxy_on));
+    stopBtn.hidden = !(running && (d.vpn_on || d.system_proxy_on) && !d.tun_active);
     stopBtn.disabled = busy;
     stopBtn.classList.toggle('armed', armed && !busy);
     stopBtn.textContent = busy && action.kind === 'stop' ? '正在关闭…' : (armed ? '确认关闭代理' : '关闭代理');
@@ -2835,6 +2852,23 @@ input::placeholder{color:var(--faint)}
   }
 
   // ------------------------------------------------------------------
+  // 应用内更新检查（只提示新版本并跳转 Release，不自动替换应用）
+  // ------------------------------------------------------------------
+  function checkUpdate() {
+    var el = $('#updateBanner');
+    if (!el) return;
+    api('/api/update').then(function (res) {
+      if (!res || !res.has_update || !res.latest) { el.hidden = true; return; }
+      var text = '发现新版本 <b>v' + esc(res.latest) + '</b>（当前 v' + esc(res.current) + '）';
+      var link = res.url
+        ? '<a class="btn" href="' + esc(res.url) + '" target="_blank" rel="noopener noreferrer">查看 Release</a>'
+        : '';
+      el.innerHTML = '<span class="banner-text">' + text + '</span>' + link;
+      el.hidden = false;
+    }).catch(function () { /* 更新检查失败静默，不打扰使用 */ });
+  }
+
+  // ------------------------------------------------------------------
   // 启动
   // ------------------------------------------------------------------
   function init() {
@@ -2845,6 +2879,7 @@ input::placeholder{color:var(--faint)}
     switchView(savedView, false, false);
     loadOptions(true);
     loadAll(true);
+    checkUpdate();
     schedule();
   }
 

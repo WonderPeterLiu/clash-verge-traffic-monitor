@@ -31,7 +31,7 @@ ACTION_LABELS = {
 }
 GUARD_ACTION_LABELS = {"ensure": "开启代理", "fix": "修复节点", "stop": "关闭代理"}
 # 这些结果码属于参数 / 状态类校验失败，不需要发提醒
-SKIP_RESULT_CODES = ("busy", "confirm_required", "bad_params", "bad_action")
+SKIP_RESULT_CODES = ("busy", "confirm_required", "bad_params", "bad_action", "tun_active")
 
 LOW_QUOTA_COOLDOWN = 12 * 3600.0
 EXPIRE_COOLDOWN = 24 * 3600.0
@@ -326,8 +326,21 @@ class AlertCenter:
             )
         return None
 
-    # ------------------------------------------------------------------
-    # 订阅动作结果
+    def handle_guard_policy_limit(self, kind: str, limit: int) -> dict[str, Any] | None:
+        """自动守护达到每小时上限：发一次 warn 提醒，避免自动化静默放弃。"""
+        if not self.enabled or not self.notify_guard:
+            return None
+        verb = "切换节点" if kind == "fix" else "开启代理"
+        return self.record(
+            "guard",
+            "warn",
+            "自动守护已达每小时上限",
+            f"过去 1 小时已自动{verb} {int(limit)} 次，自动守护暂时停止，等待窗口重置后继续；"
+            "请检查 Clash Verge 与节点状态，必要时手动处理。",
+            dedupe_key=f"guard:policy_limit:{kind}",
+            cooldown_seconds=3600.0,
+        )
+
     # ------------------------------------------------------------------
 
     def handle_action_result(self, result: dict[str, Any]) -> dict[str, Any] | None:

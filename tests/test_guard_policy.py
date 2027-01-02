@@ -25,6 +25,15 @@ def make_recorder(guard) -> list[tuple[str, str]]:
     return calls
 
 
+class FakeAlerts:
+    def __init__(self) -> None:
+        self.limits: list[tuple[str, int]] = []
+
+    def handle_guard_policy_limit(self, kind: str, limit: int) -> dict:
+        self.limits.append((kind, limit))
+        return {"kind": kind}
+
+
 def sample_snapshot(guard, controller, client) -> None:
     guard.sample(persist=False)
 
@@ -236,6 +245,136 @@ class GuardPolicyTests(GuardTestBase):
         self.assertFalse(policy["respect_manual_stop"])
         self.assertNotIn("unknown_key", policy)
         self.assertEqual(guard.policy["bad_stable_seconds"], 3600)
+
+    def test_manual_stop_persists_across_restart(self) -> None:
+        controller = FakeController(str(self.app_dir), gui=True, listening=True, services=["Ethernet"])
+        guard, controller, client = self.make_guard(
+            controller=controller,
+            guard_cfg={"policy": {"bad_stable_seconds": 0}},
+        )
+        result = guard.execute("stop", confirm=True)
+        self.assertTrue(result.ok, result.message)
+        self.assertTrue(guard._suppressed)
+        self.assertTrue(self.storage.get_meta("guard_manual_stop"))
+
+        off = FakeController(str(self.app_dir), gui=False, listening=False, services=[])
+        guard2, off, client2 = self.make_guard(
+            controller=off,
+            guard_cfg={"policy": {"bad_stable_seconds": 0}},
+        )
+        self.assertTrue(guard2.status(include_events=False)["suppressed"])
+        calls = make_recorder(guard2)
+        sample_snapshot(guard2, off, client2)
+        guard2.policy_tick()
+        self.mono += 100
+        guard2.policy_tick()
+        self.assertEqual(calls, [])
+
+        result = guard2.execute("ensure")
+        self.assertTrue(result.ok, result.message)
+        self.assertFalse(guard2._suppressed)
+        self.assertFalse(self.storage.get_meta("guard_manual_stop"))
+        self.assertEqual(guard2.status(include_events=False)["level"], "ok")
+
+    def test_probe_failure_marks_degraded_and_skips_auto(self) -> None:
+        controller = FakeController(str(self.app_dir), gui=False, listening=False, services=[])
+
+        def boom(*args, **kwargs):
+            raise RuntimeError("ps 不可用")
+
+        controller.gui_running = boom  # type: ignore[method-assign]
+        guard, controller, client = self.make_guard(
+            controller=controller,
+            guard_cfg={"policy": {"bad_stable_seconds": 0}},
+        )
+        calls = make_recorder(guard)
+        snap = guard.sample(persist=False)
+        self.assertTrue(snap["degraded"])
+        self.assertEqual(snap["degraded_reason"], "ps 不可用")
+        self.assertEqual(snap["level"], "unknown")
+        self.assertIn("监控探测异常", snap["summary"])
+        guard.policy_tick()
+        self.mono += 100
+        guard.policy_tick()
+        self.assertEqual(calls, [])
+        self.assertIsNone(guard._bad_since)
+        result = guard.execute("ensure")
+        self.assertFalse(result.ok)
+        self.assertEqual(result.code, "probe_degraded")
+
+    def test_tun_mode_detected_as_active(self) -> None:
+        controller = FakeController(
+            str(self.app_dir), gui=True, listening=True, services=[], probe=(204, 120)
+        )
+        client = FakeClient(tun_enable=True)
+        guard, controller, client = self.make_guard(
+            controller=controller,
+            client=client,
+            guard_cfg={"policy": {"bad_stable_seconds": 0}},
+        )
+        calls = make_recorder(guard)
+        snap = guard.sample(persist=False)
+        self.assertTrue(snap["tun_enabled"])
+        self.assertTrue(snap["tun_active"])
+        self.assertTrue(snap["proxy_active"])
+        self.assertFalse(snap["vpn_on"])
+        self.assertEqual(snap["level"], "ok")
+        guard.policy_tick()
+        self.mono += 100
+        guard.policy_tick()
+        self.assertEqual(calls, [])
+
+        result = guard.execute("stop", confirm=True)
+        self.assertFalse(result.ok)
+        self.assertEqual(result.code, "tun_active")
+
+    def test_tun_mode_offline_triggers_fix(self) -> None:
+        controller = FakeController(
+            str(self.app_dir), gui=True, listening=True, services=[], probe=(None, -1)
+        )
+        client = FakeClient(tun_enable=True)
+        guard, controller, client = self.make_guard(
+            controller=controller,
+            client=client,
+            guard_cfg={"policy": {"bad_stable_seconds": 0}},
+        )
+        calls = make_recorder(guard)
+        snap = guard.sample(persist=False)
+        self.assertTrue(snap["tun_active"])
+        self.assertEqual(snap["level"], "offline")
+        guard.policy_tick()
+        self.assertEqual(calls, [("fix", "auto")])
+
+    def test_hourly_limit_alert_once_and_reset(self) -> None:
+        controller = FakeController(str(self.app_dir), probe=(None, -1))
+        guard, controller, client = self.make_guard(
+            controller=controller,
+            guard_cfg={"policy": {"bad_stable_seconds": 0, "max_fixes_per_hour": 2}},
+        )
+        alerts = FakeAlerts()
+        guard.alerts = alerts
+        calls = make_recorder(guard)
+        guard._auto_history = [self.wall - 1000, self.wall - 400]
+        sample_snapshot(guard, controller, client)
+        guard.policy_tick()
+        self.assertEqual(calls, [])
+        self.assertEqual(alerts.limits, [("fix", 2)])
+        self.mono += 30
+        self.wall += 30
+        guard.policy_tick()
+        self.assertEqual(alerts.limits, [("fix", 2)])
+
+        controller.probe_result = (204, 120)
+        sample_snapshot(guard, controller, client)
+        guard.policy_tick()
+        self.assertIsNone(guard._limit_alerted_at)
+
+        controller.probe_result = (None, -1)
+        guard._auto_history = [self.wall - 1000, self.wall - 400]
+        sample_snapshot(guard, controller, client)
+        self.mono += 10
+        guard.policy_tick()
+        self.assertEqual(alerts.limits, [("fix", 2), ("fix", 2)])
 
     def test_busy_guard_skips_policy_tick(self) -> None:
         controller = FakeController(str(self.app_dir), gui=False, listening=False, services=[])

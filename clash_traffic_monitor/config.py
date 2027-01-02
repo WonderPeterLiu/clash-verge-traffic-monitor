@@ -36,6 +36,7 @@ CONFIG_FILE_KEYS = {
     "alerts",
     "subscriptions",
     "autostart",
+    "update_check",
 }
 
 # 代理守护（手动/只读监测）默认设置；可通过 config.json 的 guard 块覆盖。
@@ -65,6 +66,12 @@ GUARD_POLICY_DEFAULTS: dict[str, Any] = {
 # 开机自启默认设置；可通过 config.json 的 autostart 块覆盖。
 AUTOSTART_DEFAULTS: dict[str, Any] = {
     "enabled": False,
+}
+
+# 应用内更新检查默认设置；可通过 config.json 的 update_check 块覆盖。
+UPDATE_CHECK_DEFAULTS: dict[str, Any] = {
+    "enabled": True,
+    "check_interval_hours": 24,
 }
 
 # 提醒与通知默认设置；可通过 config.json 的 alerts 块覆盖。
@@ -124,6 +131,7 @@ class MonitorSettings:
     alerts: dict[str, Any] = field(default_factory=dict)
     subscriptions: dict[str, Any] = field(default_factory=dict)
     autostart: dict[str, Any] = field(default_factory=dict)
+    update_check: dict[str, Any] = field(default_factory=dict)
 
 
 # ---------------------------------------------------------------------------
@@ -276,6 +284,8 @@ def _validate_app_config(raw: Any, config_path: Path) -> dict[str, Any]:
             result[key] = _validate_subscriptions_config(value, config_path)
         elif key == "autostart":
             result[key] = _validate_autostart_config(value, config_path)
+        elif key == "update_check":
+            result[key] = _validate_update_check_config(value, config_path)
     return result
 
 
@@ -431,6 +441,26 @@ def _validate_autostart_config(raw: Any, config_path: Path) -> dict[str, Any]:
     return result
 
 
+def _validate_update_check_config(raw: Any, config_path: Path) -> dict[str, Any]:
+    """校验 config.json 的 update_check 配置块。"""
+    if not isinstance(raw, dict):
+        raise ConfigError(f"配置项 update_check 必须是 JSON 对象：{config_path}")
+    unknown = sorted(set(raw) - set(UPDATE_CHECK_DEFAULTS))
+    if unknown:
+        raise ConfigError(f"配置项 update_check 包含未知字段 {', '.join(unknown)}：{config_path}")
+    result: dict[str, Any] = {}
+    for key, value in raw.items():
+        if value is None:
+            continue
+        if key == "enabled":
+            result[key] = _validate_bool("update_check", key, value, config_path)
+        elif key == "check_interval_hours":
+            result[key] = _validate_number(
+                "update_check", key, value, 1, 168, config_path, integer=True
+            )
+    return result
+
+
 def load_app_config(config_path: Path | None, *, must_exist: bool = False) -> dict[str, Any]:
     """读取 JSON 应用配置；默认路径不存在时返回空配置。"""
     if config_path is None:
@@ -521,6 +551,8 @@ def resolve_settings(args: Any | None = None) -> MonitorSettings:
     subscriptions.update(file_cfg.get("subscriptions") or {})
     autostart = dict(AUTOSTART_DEFAULTS)
     autostart.update(file_cfg.get("autostart") or {})
+    update_check = dict(UPDATE_CHECK_DEFAULTS)
+    update_check.update(file_cfg.get("update_check") or {})
 
     return MonitorSettings(
         data_dir=data_dir,
@@ -538,6 +570,7 @@ def resolve_settings(args: Any | None = None) -> MonitorSettings:
         alerts=alerts,
         subscriptions=subscriptions,
         autostart=autostart,
+        update_check=update_check,
     )
 
 

@@ -37,8 +37,14 @@ codesign --verify --deep --strict --verbose=2 "${APP}"
 # 用 ditto 打包 zip，保留符号链接、扩展属性与签名信息
 ditto -c -k --sequesterRsrc --keepParent "${APP}" "${ZIP}"
 
-# 生成 dmg 镜像，便于 macOS 用户直接挂载安装
-hdiutil create -quiet -volname "${APP_NAME}" -srcfolder "${APP}" -ov -format UDZO "${DMG}"
+# 生成 dmg 镜像，便于 macOS 用户直接挂载安装；镜像内附 /Applications 快捷方式
+DMG_STAGE="dist/dmg-staging"
+rm -rf "${DMG_STAGE}"
+mkdir -p "${DMG_STAGE}"
+ditto "${APP}" "${DMG_STAGE}/${APP_NAME}.app"
+ln -s /Applications "${DMG_STAGE}/Applications"
+hdiutil create -quiet -volname "${APP_NAME}" -srcfolder "${DMG_STAGE}" -ov -format UDZO "${DMG}"
+rm -rf "${DMG_STAGE}"
 
 echo "已生成应用：${APP}"
 echo "已生成压缩包：${ZIP}"

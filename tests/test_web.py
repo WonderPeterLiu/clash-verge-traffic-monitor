@@ -362,5 +362,55 @@ class DataApiTests(WebTestBase):
             self.assertIn("error", json.loads(body.decode("utf-8")))
 
 
+class ReportAndUpdateEndpointTests(WebTestBase):
+    def test_report_json_md_csv(self) -> None:
+        date = time.strftime("%Y-%m-%d", time.localtime(self.now / 1000))
+        status, _, data = self.get_json(f"/api/report?kind=day&date={date}&top=2")
+        self.assertEqual(status, 200)
+        self.assertEqual(data["kind"], "day")
+        self.assertEqual(data["label"], date)
+        self.assertIn("totals", data)
+        self.assertLessEqual(len(data["apps"]), 2)
+
+        status, headers, body = self.get(f"/api/report?kind=week&date={date}&format=md")
+        self.assertEqual(status, 200)
+        self.assertIn("text/markdown", headers.get("Content-Type", ""))
+        self.assertIn("# 流量周报", body.decode("utf-8"))
+        self.assertIn("attachment; filename=", headers.get("Content-Disposition", ""))
+
+        status, headers, body = self.get("/api/report?kind=day&format=csv")
+        self.assertEqual(status, 200)
+        self.assertIn("text/csv", headers.get("Content-Type", ""))
+        self.assertTrue(body.decode("utf-8-sig").startswith("section,name"))
+
+        status, _, data = self.get_json("/api/report?kind=month")
+        self.assertEqual(status, 400)
+        self.assertIn("报表周期", data["error"])
+        status, _, data = self.get_json("/api/report?format=xml")
+        self.assertEqual(status, 400)
+        self.assertIn("报表格式", data["error"])
+
+    def test_update_endpoint_uses_checker(self) -> None:
+        class FakeUpdates:
+            def check(self) -> dict:
+                return {
+                    "enabled": True,
+                    "current": "1.0.0",
+                    "has_update": True,
+                    "latest": "9.9.9",
+                    "url": "https://example.test/release",
+                }
+
+        original = self.server.updates
+        self.server.updates = FakeUpdates()
+        try:
+            status, _, data = self.get_json("/api/update")
+        finally:
+            self.server.updates = original
+        self.assertEqual(status, 200)
+        self.assertTrue(data["has_update"])
+        self.assertEqual(data["latest"], "9.9.9")
+
+
 if __name__ == "__main__":
     unittest.main()

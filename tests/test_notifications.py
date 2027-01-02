@@ -251,6 +251,22 @@ class GuardAlertTests(NotificationTestBase):
         # unknown → offline 不提醒
         self.assertIsNone(center.handle_guard_level("unknown", bad_snap))
 
+    def test_guard_policy_limit_alert_once_per_hour(self) -> None:
+        center = self.make_center()
+        item = center.handle_guard_policy_limit("fix", 3)
+        self.assertIsNotNone(item)
+        self.assertEqual(item["level"], "warn")
+        self.assertEqual(item["title"], "自动守护已达每小时上限")
+        self.assertIn("切换节点", item["message"])
+        self.assertIn("3", item["message"])
+        # 同一小时内同类提醒不重复
+        self.assertIsNone(center.handle_guard_policy_limit("fix", 3))
+        # 另一种动作独立计数
+        self.assertIsNotNone(center.handle_guard_policy_limit("ensure", 3))
+        # 超过冷却后可再次提醒
+        self.clock.advance(3601)
+        self.assertIsNotNone(center.handle_guard_policy_limit("fix", 3))
+
     def test_guard_level_cooldown(self) -> None:
         center = self.make_center()
         ok_snap = {"level": "ok", "summary": "代理正常", "suppressed": False}

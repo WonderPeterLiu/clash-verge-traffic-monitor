@@ -63,11 +63,22 @@ jobs:
           print(body or "macOS 菜单栏应用自动打包发布，详见 CHANGELOG.md。")
           PY
 
+      - name: Stage release assets
+        run: |
+          VERSION="$(python -c 'from clash_traffic_monitor.config import __version__; print(__version__)')"
+          ARCH="$(uname -m)"
+          mkdir -p release-assets
+          cp "dist/Clash 流量监控-${VERSION}-macOS-${ARCH}.zip" \
+             "release-assets/Clash-Traffic-Monitor-${VERSION}-macOS-${ARCH}.zip"
+          cp "dist/Clash 流量监控-${VERSION}-macOS-${ARCH}.dmg" \
+             "release-assets/Clash-Traffic-Monitor-${VERSION}-macOS-${ARCH}.dmg"
+          ls -lh release-assets
+
       - name: Create GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           VERSION="$(python -c 'from clash_traffic_monitor.config import __version__; print(__version__)')"
-          gh release create "v${VERSION}" dist/*.zip dist/*.dmg \
+          gh release create "v${VERSION}" release-assets/*.zip release-assets/*.dmg \
             --title "v${VERSION}" \
             --notes-file release-notes.md

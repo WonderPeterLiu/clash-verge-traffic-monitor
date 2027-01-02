@@ -15,7 +15,7 @@ import os
 import re
 import time
 from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone, tzinfo
+from datetime import date, datetime, timedelta, timezone, tzinfo
 from pathlib import Path
 from typing import Any, Mapping
 from zoneinfo import ZoneInfo
@@ -681,6 +681,75 @@ class Analytics:
         return buffer.getvalue()
 
     # ------------------------------------------------------------------
+    # 日报 / 周报
+    # ------------------------------------------------------------------
+
+    def report(self, kind: str = "day", anchor: str | None = None, top_n: int = 5) -> dict[str, Any]:
+        """按本地时区生成自然日 / 自然周流量报表（周一为一周起点），并附上一周期环比。"""
+        if isinstance(top_n, bool) or not isinstance(top_n, int) or top_n < 1 or top_n > 20:
+            raise AnalyticsError("报表 TopN 必须在 1 到 20 之间")
+        kind = (kind or "day").strip().lower()
+        label, start_ms, end_ms = resolve_period(kind, anchor, self.tz)
+        span = end_ms - start_ms
+        current_filters = Filters(since_ms=start_ms, until_ms=end_ms, range_key="custom")
+        previous_filters = Filters(since_ms=start_ms - span, until_ms=start_ms, range_key="custom")
+        current = self.overview(current_filters)
+        previous = self.overview(previous_filters)
+        rankings = self.rankings(current_filters, top_n)
+
+        def totals_of(overview: dict[str, Any]) -> dict[str, int]:
+            item = overview["totals"]
+            return {
+                "upload": item["upload"],
+                "download": item["download"],
+                "total": item["total"],
+                "connections": item["connections"],
+            }
+
+        cur_totals = totals_of(current)
+        prev_totals = totals_of(previous)
+        delta_bytes = cur_totals["total"] - prev_totals["total"]
+        delta_ratio = (
+            None if prev_totals["total"] <= 0 else round(delta_bytes / prev_totals["total"], 4)
+        )
+        return {
+            "kind": kind,
+            "label": label,
+            "period": {
+                "kind": kind,
+                "label": label,
+                "start_ms": start_ms,
+                "end_ms": end_ms,
+                "start": _iso_local(start_ms, self.tz),
+                "end": _iso_local(end_ms, self.tz),
+                "timezone": str(self.tz),
+            },
+            "totals": cur_totals,
+            "compare": {
+                "start_ms": start_ms - span,
+                "end_ms": start_ms,
+                "totals": prev_totals,
+                "delta_bytes": delta_bytes,
+                "delta_ratio": delta_ratio,
+            },
+            "subscriptions": [
+                {
+                    "key": item["key"],
+                    "upload": item["upload"],
+                    "download": item["download"],
+                    "total": item["total"],
+                    "connections": item["connections"],
+                    "share": item["share"],
+                }
+                for item in current["subscriptions"]
+            ],
+            "apps": rankings["apps"],
+            "sites": rankings["sites"],
+            "nodes": rankings["nodes"],
+            "generated_at": int(time.time() * 1000),
+        }
+
+    # ------------------------------------------------------------------
     # 下拉筛选项
     # ------------------------------------------------------------------
 
@@ -704,3 +773,152 @@ class Analytics:
             "sites": distinct("site", 300),
             "apps": distinct("app", 200),
         }
+
+
+# ---------------------------------------------------------------------------
+# 日报 / 周报：周期解析与渲染（Markdown / CSV）
+# ---------------------------------------------------------------------------
+
+REPORT_KINDS = ("day", "week")
+
+
+def resolve_period(kind: str, anchor: str | None, tz: tzinfo) -> tuple[str, int, int]:
+    """把 day / week + 锚点日期（YYYY-MM-DD，默认今天）解析为本地自然周期 [start_ms, end_ms)。"""
+    kind = (kind or "day").strip().lower()
+    if kind not in REPORT_KINDS:
+        raise AnalyticsError(f"不支持的报表周期：{kind}（仅支持 day / week）")
+    day: date | None = None
+    if anchor is not None and str(anchor).strip():
+        text = str(anchor).strip()
+        try:
+            day = date.fromisoformat(text)
+        except ValueError as exc:
+            raise AnalyticsError(f"无法解析日期参数：{anchor}（应为 YYYY-MM-DD）") from exc
+    if day is None:
+        day = datetime.now(tz).date()
+    if kind == "day":
+        start_day = day
+        end_day = day + timedelta(days=1)
+        label = start_day.isoformat()
+    else:
+        start_day = day - timedelta(days=day.weekday())
+        end_day = start_day + timedelta(days=7)
+        iso = start_day.isocalendar()
+        label = f"{iso[0]}-W{iso[1]:02d}"
+    start = datetime(start_day.year, start_day.month, start_day.day, tzinfo=tz)
+    end = datetime(end_day.year, end_day.month, end_day.day, tzinfo=tz)
+    return label, int(start.timestamp() * 1000), int(end.timestamp() * 1000)
+
+
+def _format_bytes(value: Any) -> str:
+    number = float(value or 0)
+    units = ["B", "KB", "MB", "GB", "TB"]
+    idx = 0
+    while number >= 1024 and idx < len(units) - 1:
+        number /= 1024.0
+        idx += 1
+    return f"{number:.0f} {units[idx]}" if idx == 0 else f"{number:.2f} {units[idx]}"
+
+
+def _md_cell(value: Any) -> str:
+    return str(value if value is not None else "").replace("|", "\\|").replace("\n", " ")
+
+
+def _md_rank_table(title: str, key_label: str, rows: list[dict[str, Any]]) -> list[str]:
+    lines = [
+        f"## {title}",
+        "",
+        f"| {key_label} | 总量 | 上传 | 下载 | 占比 | 连接数 |",
+        "| --- | ---: | ---: | ---: | ---: | ---: |",
+    ]
+    if not rows:
+        lines.append(f"| （无数据） | 0 B | 0 B | 0 B | — | 0 |")
+    for item in rows:
+        share = item.get("share")
+        share_text = f"{float(share) * 100:.1f}%" if isinstance(share, (int, float)) else "—"
+        lines.append(
+            f"| {_md_cell(item.get('key', ''))} | {_format_bytes(item.get('total'))} | "
+            f"{_format_bytes(item.get('upload'))} | {_format_bytes(item.get('download'))} | "
+            f"{share_text} | {int(item.get('connections') or 0)} |"
+        )
+    lines.append("")
+    return lines
+
+
+def render_report_markdown(report: dict[str, Any]) -> str:
+    """把 report() 结果渲染为 Markdown 文本。"""
+    kind = report.get("kind")
+    title = "流量周报" if kind == "week" else "流量日报"
+    period = report.get("period") or {}
+    totals = report.get("totals") or {}
+    compare = report.get("compare") or {}
+    delta_bytes = int(compare.get("delta_bytes") or 0)
+    ratio = compare.get("delta_ratio")
+    if ratio is None:
+        compare_text = "上一周期无数据"
+    else:
+        sign = "+" if delta_bytes >= 0 else "-"
+        compare_text = f"较上一周期 {sign}{abs(float(ratio)) * 100:.1f}%（{sign}{_format_bytes(abs(delta_bytes))}）"
+    lines = [
+        f"# {title} · {report.get('label', '')}",
+        "",
+        f"- 统计区间：{period.get('start', '')} ~ {period.get('end', '')}（{period.get('timezone', '')}）",
+        f"- 总流量：{_format_bytes(totals.get('total'))}（上传 {_format_bytes(totals.get('upload'))} / "
+        f"下载 {_format_bytes(totals.get('download'))}，连接 {int(totals.get('connections') or 0)} 条）",
+        f"- 环比：{compare_text}",
+        "",
+    ]
+    lines += _md_rank_table("订阅用量", "订阅", list(report.get("subscriptions") or []))
+    lines += _md_rank_table("应用 Top", "应用", list(report.get("apps") or []))
+    lines += _md_rank_table("网站 Top", "网站", list(report.get("sites") or []))
+    lines += _md_rank_table("节点 Top", "节点", list(report.get("nodes") or []))
+    lines.append("> 由 Clash Verge 流量监控自动生成；统计口径与看板一致（按连接建立时间归属）。")
+    return "\n".join(lines) + "\n"
+
+
+def render_report_csv(report: dict[str, Any]) -> str:
+    """把 report() 结果渲染为便于表格软件处理的 CSV（section 列区分区块）。"""
+    buffer = io.StringIO()
+    writer = csv.writer(buffer, lineterminator="\n")
+    writer.writerow(
+        ["section", "name", "upload_bytes", "download_bytes", "total_bytes", "connections", "share"]
+    )
+    totals = report.get("totals") or {}
+    writer.writerow(
+        [
+            "totals",
+            _csv_safe(str(report.get("label", ""))),
+            totals.get("upload", 0),
+            totals.get("download", 0),
+            totals.get("total", 0),
+            totals.get("connections", 0),
+            "",
+        ]
+    )
+    compare = report.get("compare") or {}
+    prev = compare.get("totals") or {}
+    writer.writerow(
+        [
+            "previous_totals",
+            _csv_safe(f"{report.get('label', '')} 上一周期"),
+            prev.get("upload", 0),
+            prev.get("download", 0),
+            prev.get("total", 0),
+            prev.get("connections", 0),
+            compare.get("delta_ratio") if compare.get("delta_ratio") is not None else "",
+        ]
+    )
+    for section in ("subscriptions", "apps", "sites", "nodes"):
+        for item in report.get(section) or []:
+            writer.writerow(
+                [
+                    section,
+                    _csv_safe(str(item.get("key", ""))),
+                    item.get("upload", 0),
+                    item.get("download", 0),
+                    item.get("total", 0),
+                    item.get("connections", 0),
+                    item.get("share", ""),
+                ]
+            )
+    return buffer.getvalue()

@@ -433,6 +433,36 @@ class GuardConfigTests(unittest.TestCase):
 
 
 
+    def test_update_check_block_validation(self) -> None:
+        self.path.write_text(
+            json.dumps(
+                {
+                    "clash_dir": str(self.clash),
+                    "update_check": {"enabled": False, "check_interval_hours": 12},
+                }
+            ),
+            encoding="utf-8",
+        )
+        self.assertEqual(
+            load_app_config(self.path)["update_check"],
+            {"enabled": False, "check_interval_hours": 12},
+        )
+        for bad in (
+            "off",
+            [],
+            {"enabled": 1},
+            {"check_interval_hours": 0},
+            {"check_interval_hours": 169},
+            {"check_interval_hours": 2.5},
+            {"unknown": 1},
+        ):
+            self.path.write_text(
+                json.dumps({"clash_dir": str(self.clash), "update_check": bad}), encoding="utf-8"
+            )
+            with self.assertRaises(ConfigError, msg=str(bad)):
+                load_app_config(self.path)
+
+
 class GuardSettingsTests(unittest.TestCase):
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory()
@@ -484,6 +514,21 @@ class GuardSettingsTests(unittest.TestCase):
         self.assertEqual(config.GUARD_DEFAULTS["interval"], 30.0)
         settings.guard["policy"]["auto_fix"] = False
         self.assertTrue(config.GUARD_POLICY_DEFAULTS["auto_fix"])
+
+    def test_update_check_defaults_and_merge(self) -> None:
+        settings = resolve_settings(SimpleNamespace(clash_dir=str(self.clash), db=None))
+        self.assertEqual(settings.update_check, {"enabled": True, "check_interval_hours": 24})
+        data_dir = self.dir / "data"
+        data_dir.mkdir()
+        (data_dir / "config.json").write_text(
+            json.dumps({"clash_dir": str(self.clash), "update_check": {"enabled": False}}),
+            encoding="utf-8",
+        )
+        settings = resolve_settings(SimpleNamespace(clash_dir=None, db=None))
+        self.assertEqual(settings.update_check, {"enabled": False, "check_interval_hours": 24})
+        # 默认值为独立副本
+        settings.update_check["enabled"] = True
+        self.assertTrue(config.UPDATE_CHECK_DEFAULTS["enabled"])
 
     def test_guard_file_block_merged_over_defaults(self) -> None:
         data_dir = self.dir / "data"
