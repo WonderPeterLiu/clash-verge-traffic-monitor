@@ -3,7 +3,7 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 [![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-blue.svg)](pyproject.toml)
 [![Platform: macOS / Linux / Windows](https://img.shields.io/badge/Platform-macOS%20%7C%20Linux%20%7C%20Windows-lightgrey.svg)](#环境要求)
-[![Tests: 476 passing](https://img.shields.io/badge/Tests-476%20passing-brightgreen.svg)](#测试)
+[![Tests: 489 passing](https://img.shields.io/badge/Tests-489%20passing-brightgreen.svg)](#测试)
 
 基于 Clash Verge（Mihomo 内核）的本机 VPN 流量监控工具：统计整体流量与经各订阅、代理节点、网站、本地应用/工具的上传 / 下载流量，提供趋势、排行、连接明细与 CSV 导出，并自带一个只监听回环地址的本地看板与 macOS 菜单栏桌面应用（`.app`）。
 
@@ -24,7 +24,7 @@
 - **macOS 菜单栏应用**：原生 `NSStatusItem` 显示菜单栏模板图标与实时 `↑ / ↓` 速率，左键弹出 440×720 看板浮层，右键菜单或 `⌘O` 打开完整看板窗口；Dock 显示图标与运行指示、单实例、关闭窗口继续采集、休眠唤醒自动重连；`packaging/` 提供一键打包脚本，生成 `.app` 与 zip。
 - **代理守护**：每 30 秒检测混合端口监听、系统代理指向（或只读识别 TUN 模式）、经代理联网（HTTP 204）与策略组当前节点，判据与 `clash-plus-monitor` 一致；看板「代理守护」面板、菜单栏右键菜单与 `proxy` 子命令均可查看状态或手动开启代理 / 一键修复节点 / 关闭代理；节点修复同地区优先、冷却 120 秒、每小时最多 3 次；关闭代理需二次确认（必要时触发系统管理员授权）；系统状态探测异常时标记 `degraded` 并暂停自动动作；TUN 开启且内核运行时视为代理已开启，不触发自动拉起，也不会修改 TUN 配置。
 - **自动守护策略（可选）**：`guard.policy` 支持「异常自动开启代理（`auto_ensure`）」与「节点不可用 / 延迟超标自动切换（`auto_fix`）」，异常需稳定持续 `bad_stable_seconds` 秒才触发，自动动作共用冷却与每小时上限（`ensure` 失败不会每周期重试），达到上限时发一次 warn 提醒「需人工介入」；尊重手动关闭标记（持久化到 `meta.guard_manual_stop`，重启后仍不自动重开，手动开启或恢复 `ok` 才清除）；TUN 模式只读识别为已开启，系统状态探测异常时标记 `degraded` 并暂停自动动作；看板守护卡可直接开关（立即生效并写回 `config.json`），动作以 `source=auto` 接入提醒中心。
-- **节点延迟历史**：守护循环按 `guard.delay_sample_interval`（默认 300 秒，`60 ~ 3600`）对策略组候选节点并发测速，结果写入 `node_delays` 表（保留 7 天，随保留策略清理）；`GET /api/proxy/delays` 返回各节点最新延迟与近 7 天按小时聚合的历史，看板「代理守护」卡内可展开延迟面板，每节点显示当前延迟（按健康 / 偏慢 / 超时着色）、7 天 SVG 迷你趋势与最近采样时间。
+- **节点延迟历史与按地区选择**：守护循环按 `guard.delay_sample_interval`（默认 300 秒，`60 ~ 3600`）对策略组候选节点并发测速，结果写入 `node_delays` 表（保留 7 天，随保留策略清理）；`GET /api/proxy/delays` 返回各节点最新延迟、地区与近 7 天按小时聚合的历史，看板「代理守护」卡显示当前实际选中的节点名称、地区/国家与连接状态（沿策略组链解析，不显示策略组名），延迟面板支持按地区筛选、节点搜索、按国家选最快节点与逐节点手动切换；`proxy.preferred_region` 可在看板直接设置并持久化，自动选择模式下优先切到该地区延迟最低的可用节点，无可用节点时回退全局自动。
 - **应用内更新检查**：看板启动时经 `GET /api/update` 查询 GitHub 最新 Release（结果缓存 24 小时，`update_check` 配置可开关与调间隔），发现新版本时页面顶部提示并给出 Release 链接；只提示，不下载、不替换已安装的 `.app`；离线 / 限流 / 解析失败静默不影响使用；CLI 提供 `check-update`。
 - **日报与周报**：`report` 子命令与 `GET /api/report` 按本地自然日 / 自然周（周一起始）生成流量报表——总量、上传 / 下载、连接数、与上一周期环比、订阅用量、应用 / 网站 / 节点 TopN，支持 JSON / Markdown / CSV 导出；看板「流量看板」工具栏提供「下载日报 / 下载周报」。
 - **开机自启**：`launchd install / uninstall / status` 管理用户级 LaunchAgent（登录自启、异常退出自动重启），菜单栏菜单提供「开机自启」勾选项；`doctor` 输出自启状态自检段。
@@ -359,6 +359,7 @@ clash-traffic-monitor proxy switch 日本02 [--group 宝妈云]
 | --- | --- | --- | --- |
 | `mode` | 字符串 | `attached` | `attached`：依附 Clash Verge（现状，默认）；`managed`：托管 mihomo 内核（P2-M1 实验性，见下文「托管代理模式」） |
 | `kernel_path` | 字符串 | 空（按需下载） | 手动指定的内核二进制路径；留空时首次启用托管模式自动从 mihomo Releases 下载（sha256 校验）到 `<数据目录>/kernel/bin/` |
+| `preferred_region` | 字符串 | 空（不限） | 自动选择优先地区（如 `日本`、`美国`、`香港`；支持中英文地名与常见缩写识别）；看板选择后立即写回 `config.json` 并切换出口，每轮延迟采样后保活，无可用节点时回退全局自动 |
 
 托管代理模式（`proxy.mode = "managed"`，P2-M1 实验性）：
 
@@ -549,9 +550,11 @@ Clash Verge (Mihomo)                 clash-traffic-monitor                      
 | `GET /api/export.csv` | 筛选参数 + `sort`、`order` | 导出 CSV（UTF-8 带 BOM，`Content-Disposition: attachment`） |
 | `GET /api/report` | `kind=day\|week`、`date=YYYY-MM-DD`、`top=1..20`、`format=json\|md\|csv` | 日报 / 周报：自然日或自然周（周一起始，按本地时区）汇总、环比与 TopN；`md` / `csv` 作为附件下载 |
 | `GET /api/update` | — | 应用内更新检查：返回当前版本、最新 Release、是否有更新与 Release 链接（24 小时缓存，失败静默） |
-| `GET /api/proxy/status` | — | 代理守护状态快照（含自动守护策略 `policy`，见下） |
-| `GET /api/proxy/delays` | — | 节点延迟面板数据：策略组内各节点最新延迟、近 7 天按小时聚合历史（均值 / 最低 / 最高）、成功率与最近采样时间 |
+| `GET /api/proxy/status` | — | 代理守护状态快照（含自动守护策略 `policy`；`current_node` 为沿策略组链解析的实际出口节点，并附 `current_region` / `current_status` / `current_latency_ms` / `selection_mode` / `preferred_region` / `regions`） |
+| `GET /api/proxy/delays` | — | 节点延迟面板数据：各节点地区、最新延迟、近 7 天按小时聚合历史（均值 / 最低 / 最高）、成功率与最近采样时间 |
 | `POST /api/proxy/action` | — | 手动代理操作（写接口，见下） |
+| `POST /api/proxy/select` | — | 节点选择（写接口）：`{"node": "日本03"}` 手动选中具体节点、`{"region": "日本"}` 选该地区最快节点、`{"auto": true}` 恢复自动选择 |
+| `POST /api/proxy/preference` | — | 设置自动选择优先地区（写接口）：`{"preferred_region": "日本"}` 立即生效并写回 `config.json`，空字符串表示不限 |
 | `POST /api/guard/policy` | — | 更新自动守护策略（写接口）：请求体为 `guard.policy` 字段的子集，立即热生效并写回 `config.json`，返回 `200 {"policy": {...}}`；未知字段 / 非法值返回 `400`（`code: "bad_params"`），守护未运行返回 `503` |
 | `GET /api/subscriptions` | — | Clash Verge 订阅状态快照：当前订阅、各订阅元数据 / 流量 / 预测、备份列表、提醒阈值与自动更新状态（见下） |
 | `POST /api/subscriptions/action` | — | 订阅管理操作 `add` / `update` / `activate` / `delete` / `restore`（写接口，见下） |
@@ -817,7 +820,7 @@ sqlite3 "$HOME/Library/Application Support/clash-verge-traffic-monitor/traffic.d
 .venv/bin/python -m unittest tests.test_analytics -v
 ```
 
-覆盖范围：应用与站点规范化、订阅索引与重名消歧、配置合并与校验（含 `guard` / `alerts` / `subscriptions` 配置块）、控制接口候选发现、连接解析与去隐私化、采集器应用识别 / 实时速率 / 失败恢复 / 常驻循环 / 保留策略、SQLite 存储与并发读写、统计口径（总览 / 趋势 / 排行 / 明细 / CSV / 夏令时边界）、Web 接口与安全响应头、代理守护（`system_control` 系统层命令模拟与代理开关解析；`guard` 状态采样 / 分类 / `ensure` / `fix` / `stop` / 冷却限流 / 事件记录 / 后台循环 / 节点与延迟辅助 / 自动守护策略（防抖、触发、冷却、上限、热更新）；`autostart` LaunchAgent 安装 / 卸载 / 状态；`POST /api/proxy/action` 令牌、来源、Content-Type、体积与错误码；`proxy` 子命令输出与参数；状态转移与动作结果接入提醒；`launchd` 子命令与策略开关 `/api/guard/policy`；手动关闭标记持久化、探测异常 `degraded`、TUN 识别与上限提醒）、日报 / 周报（自然日与自然周周期解析、汇总与环比、Markdown / CSV 渲染、`/api/report`）、应用内更新检查（版本比较、24 小时缓存、失败静默、`/api/update` 与配置开关）、订阅管理（`profiles.py` 的 URL / 名称 / UA / uid 校验、状态快照脱敏与解析异常、新增 / 更新 / 设为当前 / 删除的写盘内容、备份与裁剪、GUI 退出失败中止、重启失败与超时、未运行不重启、忙碌互斥）、订阅扩展（`usage_forecast` 消耗预测与降采样、快照记录与冷却、余量与到期标记、备份列表与校验、`restore` 往返 / 无效内容 / 订阅缺失、自动更新到期判断 / GUI 运行跳过 / 禁用 / 忙碌 / 失败重试与退避 / 调度线程起停）、提醒（规则与冷却、持久化去重、动作结果、菜单栏摘要、AppleScript 转义、配置校验、`/api/notifications`）、单实例锁与信号唤起、菜单栏速率与代理菜单格式化、`app` 参数、边界与错误输入。共 476 个用例（`tests/test_config_gen.py`、`tests/test_kernel.py`、`tests/test_kernel_fetch.py` 为托管模式新增，`tests/test_guard.py` 含 managed 分支用例与 `is_running` 契约测试，`tests/test_collector.py` 含 managed 控制端点用例，`tests/test_config.py` 含 `proxy` 块用例；`tests/test_update_check.py`、新版 `test_guard_policy.py`、新版 `test_analytics.py` 报表用例与 `tests/test_web.py` 新接口用例为近期新增，`tests/test_config.py` / `tests/test_notifications.py` 同步扩展）。
+覆盖范围：应用与站点规范化、订阅索引与重名消歧、配置合并与校验（含 `guard` / `alerts` / `subscriptions` 配置块）、控制接口候选发现、连接解析与去隐私化、采集器应用识别 / 实时速率 / 失败恢复 / 常驻循环 / 保留策略、SQLite 存储与并发读写、统计口径（总览 / 趋势 / 排行 / 明细 / CSV / 夏令时边界）、Web 接口与安全响应头、代理守护（`system_control` 系统层命令模拟与代理开关解析；`guard` 状态采样 / 分类 / `ensure` / `fix` / `stop` / 冷却限流 / 事件记录 / 后台循环 / 节点与延迟辅助 / 自动守护策略（防抖、触发、冷却、上限、热更新）；`autostart` LaunchAgent 安装 / 卸载 / 状态；`POST /api/proxy/action` 令牌、来源、Content-Type、体积与错误码；`proxy` 子命令输出与参数；状态转移与动作结果接入提醒；`launchd` 子命令与策略开关 `/api/guard/policy`；手动关闭标记持久化、探测异常 `degraded`、TUN 识别与上限提醒）、日报 / 周报（自然日与自然周周期解析、汇总与环比、Markdown / CSV 渲染、`/api/report`）、应用内更新检查（版本比较、24 小时缓存、失败静默、`/api/update` 与配置开关）、订阅管理（`profiles.py` 的 URL / 名称 / UA / uid 校验、状态快照脱敏与解析异常、新增 / 更新 / 设为当前 / 删除的写盘内容、备份与裁剪、GUI 退出失败中止、重启失败与超时、未运行不重启、忙碌互斥）、订阅扩展（`usage_forecast` 消耗预测与降采样、快照记录与冷却、余量与到期标记、备份列表与校验、`restore` 往返 / 无效内容 / 订阅缺失、自动更新到期判断 / GUI 运行跳过 / 禁用 / 忙碌 / 失败重试与退避 / 调度线程起停）、提醒（规则与冷却、持久化去重、动作结果、菜单栏摘要、AppleScript 转义、配置校验、`/api/notifications`）、单实例锁与信号唤起、菜单栏速率与代理菜单格式化、`app` 参数、边界与错误输入。共 489 个用例（`tests/test_node_selection.py` 覆盖实际节点链解析、地区识别与优先地区自动选择，`tests/test_proxy_web.py` 含 `/api/proxy/select` 与 `/api/proxy/preference` 用例，`tests/test_config_gen.py`、`tests/test_kernel.py`、`tests/test_kernel_fetch.py` 为托管模式新增，`tests/test_guard.py` 含 managed 分支用例与 `is_running` 契约测试，`tests/test_collector.py` 含 managed 控制端点用例，`tests/test_config.py` 含 `proxy` 块用例；`tests/test_update_check.py`、新版 `test_guard_policy.py`、新版 `test_analytics.py` 报表用例与 `tests/test_web.py` 新接口用例为近期新增，`tests/test_config.py` / `tests/test_notifications.py` 同步扩展）。
 
 本次交付还在真实 Clash Verge 环境用无头 Chromium 对看板做了端到端自检：既有看板交互 54 项断言在打包应用上全部通过（54/54）；代理守护面板 21 项断言（状态展示、`重新检测`、两段式关闭确认、5 秒复位、移动端无横向溢出、无 JS / 控制台错误）中 20 项通过——唯一未通过项是脚本把当前节点名硬编码为测试当时的 `日本03`，而本次环境实际为 `日本02`，属环境差异；并完成真实往返验收：`proxy stop --yes`（关闭 Ethernet 的 web / socks 系统代理并退出 Clash Verge，无需管理员授权）→ 看板显示「代理未开启」→ 点击「开启代理」重启 Clash Verge 并恢复为「代理正常」→ 再经看板两段式确认关闭、再开启（14 项断言全部通过）；`proxy status` / `nodes` / `delay` / `switch` 与 `doctor` 均在真实环境验证。测试脚本未随仓库分发。
 

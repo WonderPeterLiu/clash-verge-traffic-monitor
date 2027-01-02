@@ -237,7 +237,7 @@ CREATE TABLE node_delays (
 
 订阅快照与提醒接口：`add_subscription_snapshots(rows: [(uid, used, total, expire)], at_ms=None) -> int`（`INSERT OR IGNORE`，同 `(uid, at_ms)` 去重，返回实际新增条数）、`subscription_snapshots(since_ms=None, uid=None, limit=5000)`（按 `at_ms ASC, id ASC`，返回 `{uid, at_ms, used, total, expire}`）；`add_notification(kind, level, title, message, dedupe_key="", at_ms=None) -> dict`（非法 `level` 降级为 `info`）、`recent_notifications(limit=20)`（新 → 旧，不返回 `dedupe_key`）、`last_notification_at(dedupe_key) -> int | None`（`MAX(at_ms)`，用于跨重启冷却）。`prune()` 一并删除早于保留期的 `subscription_snapshots` 与 `notifications`，并保证 `notifications` 最多保留最近 500 条。`SCHEMA_VERSION` 为 2：`node_delays` 表同样以 `CREATE TABLE IF NOT EXISTS` 幂等创建，`_migrate` 把旧库（`schema_version < 2`）的版本号升级为 2。
 
-节点延迟接口：`add_node_delays(rows: [(node, group_name, delay_ms)], at_ms=None) -> int`（`INSERT OR IGNORE`，同 `(at_ms, node, group_name)` 去重，`delay_ms` 下限 `-1`，同事务清理超过 7 天的旧样本，返回实际新增条数）、`node_delay_samples(since_ms=None, until_ms=None, *, node=None, group_name=None, limit=50000)`（按 `at_ms ASC, id ASC`，返回 `{at_ms, node, group_name, delay_ms}`）、`prune_node_delays(now_ms=None) -> int`；`NODE_DELAY_RETENTION_DAYS = 7`，`prune()` 一并清理。
+节点延迟接口：`add_node_delays(rows: [(node, group_name, delay_ms)], at_ms=None) -> int`（`INSERT OR IGNORE`，同 `(at_ms, node, group_name)` 去重，`delay_ms` 下限 `-1`，同事务清理超过 7 天的旧样本，返回实际新增条数）、`node_delay_samples(since_ms=None, until_ms=None, *, node=None, group_name=None, limit=50000)`（按 `at_ms ASC, id ASC`，返回 `{at_ms, node, group_name, delay_ms}`）、`latest_node_delays(since_ms=None) -> {node: {at_ms, delay_ms}}`（按节点取最新一次采样，供按地区选点与状态展示）、`prune_node_delays(now_ms=None) -> int`；`NODE_DELAY_RETENTION_DAYS = 7`，`prune()` 一并清理。
 
 ### 3.7 `analytics.py` — 统计口径实现
 
@@ -438,6 +438,14 @@ ok               = vpn_on and online
 - `kernel.py`：`KernelManager` 以 `Popen([binary, -d kernel_dir, -f config.yaml], start_new_session=True)` 启动独立进程组，`kernel.lock`（复用 `SingleInstanceLock`）防双内核；启动后轮询 `/version`（`start_timeout_seconds` 默认 30 秒，为首启 geoip 下载留时），进程早退 / 健康检查超时 / 内核缺失分别报 `start_failed` / `start_timeout` / `kernel_missing`，失败自动释放锁；`stop()` 先 SIGTERM（进程组）超时 SIGKILL 并释放锁；`ensure_alive()` 供守护循环周期调用——崩溃后指数退避重启（2s → 30s 封顶），连续 3 次失败发 err 提醒、恢复发 info 提醒；`kernel.log` 按 app.log 策略轮转（不含订阅 URL 与 secret）；`control_endpoint()` / `managed_port()` 供 guard 与看板复用 kernel-info 端点。
 - `guard.py` 双模式：`proxy_mode` 取自 `settings.proxy`（默认 attached）；managed 下 `_action_ensure` = 启动内核（`already_running` 视为就绪）→ `enable_system_proxy` → 等待 `proxy_active`，`_action_stop` = 先 `disable_system_proxy`（防悬空指向，失败则不停内核）再停内核；`_discover_client` / `_resolve_port` / `_initial_port_hint` 优先使用 kernel-info 端点与端口；`_loop_sample` 接入 `ensure_alive()`；快照新增 `proxy_mode` 字段。attached 行为不变。
 - `cli.py`：`run` / `app` 启动时 `_managed_kernel_startup()`（失败仅提示，不阻断看板），退出时 `_managed_kernel_shutdown()`（先停内核、再清指向托管端口的系统代理）；`doctor` 新增 `[6a] 托管模式自检`（二进制 / 配置 / 端口）；`proxy status` 显示代理模式。
+
+### 3.13b-2 实际节点解析、地区筛选与优先地区自动选择
+
+- **地区识别**：`guard.node_region(name)` 从节点名提取规范地区名（如 `日本`、`美国`、`香港`、`中国台湾`），支持中文地名、英文国名/城市与常见缩写（英文按 `(?<![A-Za-z0-9])...(?![A-Za-z0-9])` 词边界匹配，避免 `GB` 等单位误判）；`_REGION_CANONICAL` 为合法地区白名单。
+- **策略组链解析**：`resolve_selection(proxies, group)` 沿 `now` 逐层解析（最多 8 层、防环），输出 `SelectionInfo(group, current, actual_node, region, selection_mode, chain)`；`selection_mode` 区分 `auto`（URLTest/Fallback/LoadBalance 或指向「自动选择」）、`manual`、`direct`、`unknown`。`_probe` 用真实节点填充快照 `current_node`，并附 `current_selector` / `current_region` / `current_status` / `current_latency_ms` / `selection_mode` / `preferred_region` / `regions`（各地区节点数与可用最快延迟），不再把「自动选择」策略组名误当成节点名。
+- **手动与地区选择**：`selector_group_for_node()` 找可承载目标节点的 Selector；托管模式下若「代理」组当前未指向「手动选择」，先 `PUT /proxies/代理 {"name":"手动选择"}` 再 `PUT /proxies/手动选择 {"name":<node>}`，保证切换实际生效。`select_node(node)` 选具体节点，`select_region(region)` 按最近 24 小时延迟采样挑该地区最快可用节点，`restore_auto()` 恢复内核全局自动选择。
+- **优先地区自动选择**：`proxy.preferred_region` 通过 `update_proxy_preference()` 原子写回 `config.json`（保留其余配置，0600）；`set_preferred_region()` 立即调用 `apply_preferred_region(force=True)`，`_maybe_sample_delays()` 在每轮延迟采样后按优先地区保活。若出口地区已符合优先地区则不重复切换；若该地区无可用节点（无采样或全部超时/超阈值），回退内核自动选择并从接口返回 `fallback=true`。
+- **Web 与前端**：新增 `POST /api/proxy/select`（`node` / `region` / `auto`）与 `POST /api/proxy/preference`（`preferred_region`），均复用写接口令牌、来源与 Content-Type 校验；`/api/proxy/status`、`/api/proxy/delays` 透传 `current_region`、`preferred_region`、`selection_mode` 与每节点 `region`。看板去掉 1280px 上限以适配全屏/宽屏，守护卡展示「当前实际选中」（节点、地区、连接状态、延迟、模式）与「恢复自动选择」，延迟面板提供优先地区下拉、地区筛选 chips、搜索、按地区选最快与逐节点「选用」。
 
 ### 3.13c `autostart.py` — 开机自启 LaunchAgent 管理
 
