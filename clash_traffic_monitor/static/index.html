@@ -56,7 +56,7 @@ body.is-loading .progress{opacity:1}
 .progress::after{content:"";position:absolute;top:0;left:0;height:100%;width:38%;background:linear-gradient(90deg,transparent,var(--accent),var(--c-up),transparent);animation:slide 1.1s linear infinite}
 @keyframes slide{from{transform:translateX(-100%)}to{transform:translateX(300%)}}
 
-.app{max-width:1280px;margin:0 auto;padding:16px 14px 40px;display:flex;flex-direction:column;gap:14px}
+.app{width:100%;min-width:0;margin:0 auto;padding:16px 14px 40px;display:flex;flex-direction:column;gap:14px}
 
 /* ---------- 顶栏 ---------- */
 .topbar{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:12px 16px;padding:4px 2px}
@@ -142,7 +142,28 @@ body.is-loading .progress{opacity:1}
 .delay-hint{font-size:12px;color:var(--muted);line-height:1.6;margin-top:2px;overflow-wrap:anywhere}
 .delay-body{margin-top:8px;display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:6px 10px}
 .delay-body[hidden]{display:none}
-.delay-row{display:grid;grid-template-columns:minmax(0,1fr) 88px auto;grid-template-areas:"name spark val" "meta meta meta";align-items:center;gap:2px 8px;padding:6px 8px;border-radius:9px;border:1px solid var(--line);background:var(--panel);min-width:0}
+.delay-row{display:grid;grid-template-columns:minmax(0,1fr) 88px auto;grid-template-areas:"name spark val" "meta meta pick";align-items:center;gap:3px 8px;padding:6px 8px;border-radius:9px;border:1px solid var(--line);background:var(--panel);min-width:0}
+.delay-row.is-current{border-color:color-mix(in srgb,var(--accent) 45%,var(--line));background:color-mix(in srgb,var(--accent-soft) 45%,var(--panel))}
+.delay-pick{grid-area:pick;justify-self:end;height:24px;padding:0 9px;border-radius:7px;border:1px solid var(--line-strong);background:var(--panel-2);color:var(--text);font-size:11.5px;font-weight:600;cursor:pointer;white-space:nowrap}
+.delay-pick:hover{border-color:var(--accent);color:var(--accent)}
+.delay-pick[disabled]{opacity:.55;cursor:default}
+.delay-row.is-current .delay-pick{color:var(--accent);border-color:color-mix(in srgb,var(--accent) 40%,var(--line))}
+.node-now{display:flex;align-items:center;justify-content:space-between;gap:8px 12px;flex-wrap:wrap;margin-top:9px;padding:9px 12px;border-radius:11px;border:1px solid color-mix(in srgb,var(--accent) 32%,var(--line));background:var(--accent-soft)}
+.node-now[hidden]{display:none}
+.node-now-main{display:flex;align-items:center;gap:5px 8px;flex-wrap:wrap;min-width:0;font-size:13px}
+.node-now-main strong{font-size:14px;overflow-wrap:anywhere}
+.node-now-meta{color:var(--muted);font-size:12px}
+.badge.status-online{color:var(--ok);background:var(--ok-soft);border-color:color-mix(in srgb,var(--ok) 30%,transparent)}
+.badge.status-offline{color:var(--err);background:var(--err-soft);border-color:color-mix(in srgb,var(--err) 30%,transparent)}
+.badge.status-direct{color:var(--c-direct);background:var(--panel);border-color:var(--line)}
+.node-picker{display:flex;flex-direction:column;gap:8px;margin-top:9px;padding:9px 10px;border-radius:10px;border:1px solid var(--line);background:var(--panel)}
+.node-picker-row{display:flex;flex-wrap:wrap;align-items:center;gap:6px 10px;font-size:12.5px}
+.node-picker-row select{width:auto;min-width:132px;max-width:100%;height:30px;font-size:12.5px}
+.region-chips{display:flex;flex-wrap:wrap;gap:5px}
+.region-chip{height:26px;padding:0 10px;border-radius:999px;border:1px solid var(--line-strong);background:var(--panel);color:var(--muted);font-size:12px;cursor:pointer;white-space:nowrap}
+.region-chip:hover{border-color:var(--accent);color:var(--accent)}
+.region-chip[aria-pressed="true"]{background:var(--accent);border-color:var(--accent);color:var(--on-accent);font-weight:600}
+.node-picker input[type="search"]{height:30px;font-size:12.5px}
 .delay-name{grid-area:name;font-weight:600;font-size:12.5px;min-width:0;overflow-wrap:anywhere;display:flex;flex-wrap:wrap;align-items:center;gap:3px 6px}
 .delay-spark{grid-area:spark;width:88px;height:26px;display:block;overflow:visible}
 .delay-spark polyline{fill:none;stroke:var(--muted);stroke-width:1.5;stroke-linejoin:round;stroke-linecap:round;vector-effect:non-scaling-stroke}
@@ -441,6 +462,14 @@ input::placeholder{color:var(--faint)}
   .data-table td.row-empty{display:block;text-align:center}
   .data-table td.row-empty::before{content:none}
 }
+@media (min-width:1500px){
+  .delay-body{grid-template-columns:repeat(auto-fit,minmax(320px,1fr))}
+  .filter-grid{grid-template-columns:repeat(auto-fit,minmax(180px,1fr))}
+  .kpis{grid-template-columns:repeat(auto-fit,minmax(190px,1fr))}
+}
+@media (min-width:1900px){
+  .delay-body{grid-template-columns:repeat(auto-fit,minmax(370px,1fr))}
+}
 @media (min-width:761px) and (max-width:980px){
   .data-table th,.data-table td{padding:8px 7px}
 }
@@ -511,6 +540,16 @@ input::placeholder{color:var(--faint)}
       </div>
     </div>
     <div class="proxy-facts" id="proxyFacts" aria-label="代理状态明细"></div>
+    <div class="node-now" id="nodeNow" hidden aria-live="polite">
+      <div class="node-now-main">
+        <span class="muted">当前实际选中</span>
+        <span class="badge" id="nodeNowRegion" hidden></span>
+        <strong id="nodeNowName">—</strong>
+        <span class="badge" id="nodeNowStatus"></span>
+        <span class="node-now-meta" id="nodeNowMeta"></span>
+      </div>
+      <button type="button" class="btn tiny" id="restoreAutoBtn">恢复自动选择</button>
+    </div>
     <div class="delay-panel" id="delayPanel" hidden>
       <div class="delay-head">
         <div>
@@ -519,7 +558,19 @@ input::placeholder{color:var(--faint)}
         </div>
         <button type="button" class="btn tiny" id="delayToggle" aria-expanded="true" aria-controls="delayBody">收起</button>
       </div>
-      <div class="delay-body" id="delayBody" aria-label="节点延迟与近 7 天趋势"></div>
+      <div class="node-picker" id="nodePicker">
+        <div class="node-picker-row">
+          <label for="preferredRegion">自动选择优先地区</label>
+          <select id="preferredRegion"><option value="">不限（全局最快）</option></select>
+          <span class="note" id="preferredHint">优先地区无可用节点时自动回退全局最快</span>
+        </div>
+        <div class="region-chips" id="regionChips" role="group" aria-label="按地区筛选节点"></div>
+        <div class="node-picker-row">
+          <input type="search" id="nodeSearch" placeholder="搜索节点名或地区…" autocomplete="off" spellcheck="false">
+          <button type="button" class="btn tiny" id="pickRegionBestBtn" hidden>选该地区最快节点</button>
+        </div>
+      </div>
+      <div class="delay-body" id="delayBody" aria-label="节点延迟、地区与近 7 天趋势"></div>
     </div>
     <div class="proxy-policy" id="proxyPolicy" hidden>
       <span class="policy-label">自动守护策略</span>
@@ -866,6 +917,10 @@ input::placeholder{color:var(--faint)}
   var proxyData = null;
   var delayData = null;
   var delayCollapsed = false;
+  var regionFilter = '';
+  var nodeSearchText = '';
+  var lastRegionChipsHtml = '';
+  var lastPrefOptionsHtml = '';
   var proxyPollTimer = null;
   var proxyLocalMsg = null;
   var stopArmedUntil = 0;
@@ -1115,6 +1170,31 @@ input::placeholder{color:var(--faint)}
       '<span class="fact-k">' + esc(label) + '</span><b>' + esc(value) + '</b></span>';
   }
 
+  var NODE_STATUS_LABELS = { online: '连接正常', offline: '连接异常', direct: '直连', unknown: '状态未知' };
+  var SELECTION_MODE_LABELS = { auto: '自动选择', manual: '手动选择', direct: '直连', unknown: '未识别' };
+
+  function renderNodeNow(d, running) {
+    var box = $('#nodeNow');
+    if (!box) return;
+    if (!running || !(d.current_node || d.current_selector)) { box.hidden = true; return; }
+    box.hidden = false;
+    var region = $('#nodeNowRegion');
+    if (d.current_region) { region.textContent = d.current_region; region.hidden = false; }
+    else region.hidden = true;
+    $('#nodeNowName').textContent = d.current_node || '—';
+    var st = d.current_status || 'unknown';
+    var status = $('#nodeNowStatus');
+    status.textContent = NODE_STATUS_LABELS[st] || st;
+    status.className = 'badge' + (st === 'online' || st === 'offline' || st === 'direct' ? ' status-' + st : '');
+    var parts = [];
+    var modeText = SELECTION_MODE_LABELS[d.selection_mode] || '';
+    if (modeText) parts.push(modeText);
+    if (d.current_latency_ms != null) parts.push(d.current_latency_ms + ' ms');
+    if (d.selector_group) parts.push('策略组「' + d.selector_group + '」');
+    if (d.preferred_region) parts.push('优先 ' + d.preferred_region);
+    $('#nodeNowMeta').textContent = parts.join(' · ');
+  }
+
   function renderProxy(data) {
     proxyData = data || null;
     var d = proxyData || {};
@@ -1151,7 +1231,8 @@ input::placeholder{color:var(--faint)}
         html += proxyFact(d.online ? 'ok' : (d.port_listening ? 'err' : 'off'), '经代理联网', onlineText);
         html += proxyFact(d.api_listening ? 'ok' : 'warn', '控制接口', d.api_listening ? '可用' : '不可用');
         if (d.selector_group || d.current_node) {
-          html += proxyFact(proxyActive ? 'ok' : 'off', '当前节点', (d.current_node || '—') + (d.selector_group ? ' · ' + d.selector_group : ''));
+          html += proxyFact(d.current_status === 'offline' ? 'err' : (proxyActive ? 'ok' : 'off'), '当前节点',
+            (d.current_node || '—') + (d.current_region ? ' · ' + d.current_region : ''));
         }
         if (d.suppressed) html += proxyFact('warn', '手动关闭', '已暂停自动开启');
         $('#proxyFacts').innerHTML = html;
@@ -1159,6 +1240,7 @@ input::placeholder{color:var(--faint)}
     } else {
       $('#proxyFacts').innerHTML = '';
     }
+    renderNodeNow(d, running);
 
     var policyRow = $('#proxyPolicy');
     var policy = (d.policy && typeof d.policy === 'object') ? d.policy : null;
@@ -1280,6 +1362,27 @@ input::placeholder{color:var(--faint)}
       esc((node.name || '节点') + ' 近 7 天平均延迟趋势') + '"><polyline points="' + coords.join(' ') + '"></polyline></svg>';
   }
 
+  function applyNodeFilter() {
+    var rows = $$('#delayBody .delay-row');
+    var count = 0;
+    rows.forEach(function (row) {
+      var region = row.getAttribute('data-region') || '';
+      var name = (row.getAttribute('data-name') || '').toLowerCase();
+      var okRegion = !regionFilter || region === regionFilter;
+      var okText = !nodeSearchText || name.indexOf(nodeSearchText) >= 0 || region.toLowerCase().indexOf(nodeSearchText) >= 0;
+      row.hidden = !(okRegion && okText);
+      if (!row.hidden) count += 1;
+    });
+    var sub = $('#delaySub');
+    if (sub && delayData && Array.isArray(delayData.nodes)) {
+      var total = delayData.nodes.length;
+      sub.textContent = '近 ' + (Number(delayData.retention_days) || 7) + ' 天 · ' +
+        (count === total ? total + ' 个节点' : count + ' / ' + total + ' 个节点');
+    }
+    var bestBtn = $('#pickRegionBestBtn');
+    if (bestBtn) bestBtn.hidden = !regionFilter;
+  }
+
   function renderDelays(data) {
     delayData = data || null;
     var panel = $('#delayPanel');
@@ -1298,23 +1401,59 @@ input::placeholder{color:var(--faint)}
     var interval = Number(data.sample_interval_seconds) || 0;
     var intervalText = interval >= 60 ? Math.round(interval / 60) + ' 分钟' : (interval ? interval + ' 秒' : '固定间隔');
     var okCount = 0;
+    var currentName = data.current_node || (proxyData && proxyData.current_node) || '';
+    var regionCounts = {};
+    for (var r = 0; r < nodes.length; r++) {
+      var region = nodes[r] && nodes[r].region;
+      if (region) regionCounts[region] = (regionCounts[region] || 0) + 1;
+    }
+    var regionList = Object.keys(regionCounts).sort(function (a, b) {
+      return regionCounts[b] - regionCounts[a] || a.localeCompare(b, 'zh-CN');
+    });
+    if (regionFilter && regionFilter !== '全部' && regionCounts[regionFilter] == null) regionFilter = '';
+    var chipsHtml = '<button type="button" class="region-chip" data-region="" aria-pressed="' + (!regionFilter ? 'true' : 'false') + '">全部 ' + nodes.length + '</button>';
+    for (var ri = 0; ri < regionList.length; ri++) {
+      var rname = regionList[ri];
+      chipsHtml += '<button type="button" class="region-chip" data-region="' + esc(rname) + '" aria-pressed="' + (regionFilter === rname ? 'true' : 'false') + '">' + esc(rname) + ' ' + regionCounts[rname] + '</button>';
+    }
+    if (lastRegionChipsHtml !== chipsHtml) {
+      $('#regionChips').innerHTML = chipsHtml;
+      lastRegionChipsHtml = chipsHtml;
+    }
+    var prefSel = $('#preferredRegion');
+    var prefValue = data.preferred_region != null ? data.preferred_region : ((proxyData && proxyData.preferred_region) || '');
+    var prefHtml = '<option value="">不限（全局最快）</option>';
+    for (var pi = 0; pi < regionList.length; pi++) {
+      prefHtml += '<option value="' + esc(regionList[pi]) + '">' + esc(regionList[pi]) + '（' + regionCounts[regionList[pi]] + ' 个节点）</option>';
+    }
+    if (prefValue && regionCounts[prefValue] == null) prefHtml += '<option value="' + esc(prefValue) + '">' + esc(prefValue) + '（当前订阅暂无）</option>';
+    if (lastPrefOptionsHtml !== prefHtml) {
+      prefSel.innerHTML = prefHtml;
+      lastPrefOptionsHtml = prefHtml;
+    }
+    if (document.activeElement !== prefSel) prefSel.value = prefValue || '';
+    var bestBtn = $('#pickRegionBestBtn');
+    if (bestBtn) bestBtn.hidden = !regionFilter;
+
     var html = '';
     for (var i = 0; i < nodes.length; i++) {
       var node = nodes[i] || {};
       var tone = delayTone(node, threshold);
       if (tone === 'ok') okCount += 1;
+      var isCurrent = !!(node.is_current || (currentName && node.name === currentName));
       var latestText = node.latest_ms > 0 ? (fmtInt(node.latest_ms) + ' ms') : (node.latest_at != null ? '超时' : '—');
       var meta = [];
+      if (node.region) meta.push(node.region);
       if (node.latest_at != null) meta.push(fmtTime(node.latest_at, 'short') + ' 采样');
       if (node.avg_ms != null) meta.push('均值 ' + fmtInt(node.avg_ms) + ' ms');
-      if (node.min_ms != null && node.max_ms != null) meta.push(fmtInt(node.min_ms) + '–' + fmtInt(node.max_ms) + ' ms');
-      if (node.samples) meta.push('成功率 ' + Math.round((Number(node.success_rate) || 0) * 100) + '%（' + fmtInt(node.samples) + ' 次）');
-      html += '<div class="delay-row ' + tone + (node.is_current ? ' is-current' : '') + '">' +
+      if (node.samples) meta.push('成功率 ' + Math.round((Number(node.success_rate) || 0) * 100) + '%');
+      html += '<div class="delay-row ' + tone + (isCurrent ? ' is-current' : '') + '" data-region="' + esc(node.region || '') + '" data-name="' + esc(node.name || '') + '">' +
         '<div class="delay-name"><span>' + esc(node.name || '未知节点') + '</span>' +
-        (node.is_current ? '<span class="badge proxy">当前</span>' : '') + '</div>' +
+        (isCurrent ? '<span class="badge proxy">当前</span>' : '') + '</div>' +
         delaySparkSvg(node, since, until, bucketMs) +
         '<div class="delay-val">' + esc(latestText) + '</div>' +
         '<div class="delay-meta">' + esc(meta.join(' · ') || '暂无采样') + '</div>' +
+        '<button type="button" class="delay-pick" data-pick="' + esc(node.name || '') + '"' + (isCurrent ? ' disabled' : '') + '>' + (isCurrent ? '已选中' : '选用') + '</button>' +
         '</div>';
     }
     $('#delaySub').textContent = '近 ' + retention + ' 天 · ' + nodes.length + ' 个节点';
@@ -1326,12 +1465,13 @@ input::placeholder{color:var(--faint)}
     } else {
       hint = '每 ' + intervalText + ' 自动测速 · 保留 ' + retention + ' 天' +
         (data.group ? ' · 策略组「' + data.group + '」' : '') +
-        (data.current_node ? ' · 当前节点「' + data.current_node + '」' : '') +
+        (currentName ? ' · 当前节点「' + currentName + '」' : '') +
         ' · 正常 ' + okCount + '/' + nodes.length;
     }
     $('#delayHint').textContent = hint;
     var body = $('#delayBody');
     body.innerHTML = html;
+    applyNodeFilter();
     body.hidden = delayCollapsed || !nodes.length;
     var toggle = $('#delayToggle');
     toggle.hidden = !nodes.length;
@@ -1380,6 +1520,49 @@ input::placeholder{color:var(--faint)}
       renderProxy(proxyData);
     }).catch(function (err) {
       proxyLocalMsg = { tone: 'err', text: (err && err.message) ? err.message : '策略更新失败' };
+      renderProxy(proxyData);
+    });
+  }
+
+  function reloadNodeState() {
+    return Promise.all([api('/api/proxy/status'), api('/api/proxy/delays')]).then(function (res) {
+      proxyLocalMsg = null;
+      renderProxy(res[0]);
+      renderDelays(res[1]);
+    }).catch(function (err) {
+      proxyLocalMsg = { tone: 'err', text: (err && err.message) ? err.message : '刷新节点状态失败' };
+      renderProxy(proxyData || { running: false, level: 'unknown' });
+    });
+  }
+
+  function sendNodeSelection(path, payload, successText) {
+    var meta = document.querySelector('meta[name="cvtm-token"]');
+    var token = meta ? (meta.getAttribute('content') || '') : '';
+    if (!token || token.indexOf('__CVTM') === 0) {
+      proxyLocalMsg = { tone: 'err', text: '页面缺少安全令牌，请刷新看板后重试。' };
+      renderProxy(proxyData || { running: false, level: 'unknown' });
+      return;
+    }
+    proxyLocalMsg = { tone: 'info', text: '正在提交节点选择…' };
+    renderProxy(proxyData || { running: false, level: 'unknown' });
+    fetch(path, {
+      method: 'POST',
+      cache: 'no-store',
+      headers: { 'Content-Type': 'application/json', 'Accept': 'application/json', 'X-CVTM-Token': token },
+      body: JSON.stringify(payload)
+    }).then(function (res) {
+      return res.text().then(function (text) {
+        var data = null;
+        try { data = text ? JSON.parse(text) : null; } catch (e) { data = null; }
+        if (!res.ok) throw new Error((data && data.error) ? data.error : ('请求失败（HTTP ' + res.status + '）'));
+        return data;
+      });
+    }).then(function (data) {
+      proxyLocalMsg = { tone: 'ok', text: successText(data || {}) };
+      renderProxy(proxyData);
+      reloadNodeState();
+    }).catch(function (err) {
+      proxyLocalMsg = { tone: 'err', text: (err && err.message) ? err.message : '节点选择失败' };
       renderProxy(proxyData);
     });
   }
@@ -2729,6 +2912,50 @@ input::placeholder{color:var(--faint)}
         delayToggle.setAttribute('aria-expanded', delayCollapsed ? 'false' : 'true');
       });
     }
+
+    // 节点地区筛选与手动/自动选择
+    $('#regionChips').addEventListener('click', function (e) {
+      var chip = e.target.closest('.region-chip');
+      if (!chip) return;
+      regionFilter = chip.getAttribute('data-region') || '';
+      $$('#regionChips .region-chip').forEach(function (b) {
+        b.setAttribute('aria-pressed', b === chip ? 'true' : 'false');
+      });
+      applyNodeFilter();
+    });
+    $('#nodeSearch').addEventListener('input', function (e) {
+      nodeSearchText = (e.target.value || '').trim().toLowerCase();
+      applyNodeFilter();
+    });
+    $('#preferredRegion').addEventListener('change', function (e) {
+      var value = e.target.value || '';
+      if (proxyData && (proxyData.preferred_region || '') === value) return;
+      sendNodeSelection('/api/proxy/preference', { preferred_region: value }, function (data) {
+        return data.fallback
+          ? '已设置优先地区「' + (data.preferred_region || '不限') + '」，当前暂无可用节点，已保持原自动选择。'
+          : '优先地区已设为「' + (data.preferred_region || '不限') + '」' + (data.node ? '，已自动切换到 ' + data.node : '');
+      });
+    });
+    $('#delayBody').addEventListener('click', function (e) {
+      var btn = e.target.closest('button[data-pick]');
+      if (!btn || btn.disabled) return;
+      var name = btn.getAttribute('data-pick') || '';
+      if (!name) return;
+      sendNodeSelection('/api/proxy/select', { node: name }, function () {
+        return '已手动切换到节点「' + name + '」';
+      });
+    });
+    $('#pickRegionBestBtn').addEventListener('click', function () {
+      if (!regionFilter) return;
+      sendNodeSelection('/api/proxy/select', { region: regionFilter }, function (data) {
+        return '已选择「' + regionFilter + '」地区最快节点：' + (data.node || '—');
+      });
+    });
+    $('#restoreAutoBtn').addEventListener('click', function () {
+      sendNodeSelection('/api/proxy/select', { auto: true }, function () {
+        return '已恢复自动选择；若设置了优先地区，将继续按优先地区自动选点。';
+      });
+    });
 
     // 代理守护操作
     $('#proxyTools').addEventListener('click', function (e) {
