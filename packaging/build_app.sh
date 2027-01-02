@@ -5,17 +5,20 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 PYTHON="${PYTHON:-.appenv/bin/python}"
+# 允许 PYTHON 传 PATH 上的命令名（如 CI 里的 PYTHON=python）或相对/绝对路径
+if RESOLVED_PYTHON="$(command -v "${PYTHON}" 2>/dev/null)"; then
+  PYTHON="${RESOLVED_PYTHON}"
+elif [ ! -x "${PYTHON}" ]; then
+  echo "找不到 Python 环境：${PYTHON}（先用 uv venv .appenv && uv pip install --python .appenv/bin/python PyYAML pyobjc-framework-Cocoa pyobjc-framework-WebKit pyinstaller）" >&2
+  exit 1
+fi
+
 APP_NAME="Clash 流量监控"
 VERSION="$("${PYTHON}" -c 'import re, pathlib; print(re.search(r"^__version__ = \"([^\"]+)\"", pathlib.Path("clash_traffic_monitor/config.py").read_text(), re.M).group(1))')"
 ARCH="$(uname -m)"
 APP="dist/${APP_NAME}.app"
 ZIP="dist/${APP_NAME}-${VERSION}-macOS-${ARCH}.zip"
 DMG="dist/${APP_NAME}-${VERSION}-macOS-${ARCH}.dmg"
-
-if [ ! -x "${PYTHON}" ]; then
-  echo "找不到 Python 环境：${PYTHON}（先用 uv venv .appenv && uv pip install --python .appenv/bin/python PyYAML pyobjc-framework-Cocoa pyobjc-framework-WebKit pyinstaller）" >&2
-  exit 1
-fi
 
 if [ ! -f "clash_traffic_monitor/static/app.icns" ]; then
   echo "缺少图标文件，请先运行：python3 packaging/build_icons.py（需要 Pillow 与 numpy）" >&2
