@@ -22,6 +22,15 @@ logger = logging.getLogger(__name__)
 __version__ = "1.0.0"
 
 APP_ID = "clash-verge-traffic-monitor"
+
+# ---------------------------------------------------------------------------
+# 托管代理模式（P2）：锁定的 mihomo 内核版本
+# 升级内核时同步更新 THIRD_PARTY_NOTICES.md 与 kernel_fetch.KERNEL_SHA256
+# ---------------------------------------------------------------------------
+
+KERNEL_VERSION = "v1.19.17"
+KERNEL_REVISION = "a001b1b"
+KERNEL_SOURCE_URL = f"https://github.com/MetaCubeX/mihomo/releases/tag/{KERNEL_VERSION}"
 CLASH_RUNTIME_FILES = ("clash-verge.yaml", "config.yaml")
 CONFIG_FILE_KEYS = {
     "clash_dir",
