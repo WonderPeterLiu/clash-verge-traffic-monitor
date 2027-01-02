@@ -4,6 +4,7 @@
 
 ### 新增
 
+- **托管代理模式（P2-M1，实验性）**：新增 `proxy` 配置块（`mode` 默认 `attached`，可选 `managed`；`kernel_path` 支持手动指定内核）。managed 模式下本工具托管 mihomo 内核子进程：`config_gen` 生成内核配置（7899+ 端口避让、127.0.0.1 随机控制接口 + secret、`proxy-providers` 直连订阅 URL、保守默认规则、`kernel-info.json` 0600 落盘）；`kernel_fetch` 按需下载锁定版本 `v1.19.17`（gz 与解压后双重 sha256 校验，网络失败重试，已存在校验通过则跳过）；`kernel.py` 管理内核生命周期（`kernel.lock` 防双内核、/version 健康检查、崩溃指数退避重启、连续失败提醒、退出联动停内核并清系统代理、kernel.log 轮转）；`guard` 双模式分支——managed 的 `ensure` = 启动内核 + `enable_system_proxy`（新增，含管理员授权回退），`stop` = 先清系统代理再停内核，控制接口与端口复用 kernel-info，守护循环接入内核保活；`run` / `app` 启动拉起内核、退出联动清理；`doctor` 新增 `[6a] 托管模式自检`，`proxy status` 显示代理模式；发行物 Resources 附 `THIRD_PARTY_NOTICES.md` 与 GPL-3.0 许可（安装包不含内核二进制，见合规说明）。
 - **节点延迟面板与 7 天历史**：`guard` 配置新增 `delay_sample_interval`（默认 300 秒，`60 ~ 3600`），守护循环按间隔对策略组候选节点并发测速并写入新表 `node_delays`（`SCHEMA_VERSION` 升至 2，旧库自动迁移；样本保留 7 天，随保留策略清理）；新增 `GET /api/proxy/delays`（各节点最新延迟、近 7 天按小时聚合的均值 / 最低 / 最高、成功率与最近采样时间，守护未运行时也可读取历史），看板「代理守护」卡新增可展开延迟面板：每节点一行，显示按健康 / 偏慢 / 超时着色的当前延迟、7 天 SVG 迷你趋势与最近采样时间。
 - **趋势周期环比**：`Analytics.trend` 新增 `compare` 参数，`GET /api/trend?compare=1` 附带上一等长周期区间与总量 `compare{since,until,totals,delta_bytes,delta_ratio}`（上一周期无数据时 `delta_ratio=null`），看板趋势卡展示「较上一周期」变化。
 - **排行深化**：`GET /api/rankings` 各维度条目新增 `avg_bytes`（平均每条连接流量）、`prev_total` 与 `delta_ratio`（与上一等长周期同维度总量比较），并新增 `others`（超出显示条数的长尾名目合计：条数、总量与占比），看板排行列表同步展示均值、环比与「其他」行。

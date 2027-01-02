@@ -70,8 +70,8 @@ class KernelManager:
         self._monotonic = monotonic
         self._sleep_impl = sleep_impl
 
-        # 行为参数（测试可覆盖）
-        self.start_timeout_seconds = 15.0
+        # 行为参数（测试可覆盖）；默认 30 秒是为首次启动留出 mihomo 下载 geoip.metadb 的时间
+        self.start_timeout_seconds = 30.0
         self.stop_timeout_seconds = 10.0
         self.health_poll_seconds = 0.25
 

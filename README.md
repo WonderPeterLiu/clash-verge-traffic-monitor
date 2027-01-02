@@ -3,7 +3,7 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 [![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-blue.svg)](pyproject.toml)
 [![Platform: macOS / Linux / Windows](https://img.shields.io/badge/Platform-macOS%20%7C%20Linux%20%7C%20Windows-lightgrey.svg)](#环境要求)
-[![Tests: 422 passing](https://img.shields.io/badge/Tests-422%20passing-brightgreen.svg)](#测试)
+[![Tests: 468 passing](https://img.shields.io/badge/Tests-468%20passing-brightgreen.svg)](#测试)
 
 基于 Clash Verge（Mihomo 内核）的本机 VPN 流量监控工具：统计整体流量与经各订阅、代理节点、网站、本地应用/工具的上传 / 下载流量，提供趋势、排行、连接明细与 CSV 导出，并自带一个只监听回环地址的本地看板与 macOS 菜单栏桌面应用（`.app`）。
 
@@ -155,6 +155,7 @@ xattr -dr com.apple.quarantine "/Applications/Clash 流量监控.app"
   - `traffic.db`：连接与统计元数据；
   - `app.lock`：菜单栏应用单实例锁（`flock`，记录持有者 PID）；
   - `collector.lock`：采集器单实例锁（`app` / `run` / `collect` 共用，同一数据目录只允许一个采集实例）；
+  - `kernel/`：托管代理模式（`proxy.mode = "managed"`）的 mihomo 内核与配置（`bin/` 内核二进制、`config.yaml` 内核配置、`kernel-info.json` 端口与密钥、`kernel.log` 内核日志，均不含于安装包，按需生成）；
   - `app.log`：打包应用的运行日志（启动、Clash 连接、看板页面加载、退出与错误摘要；单文件 1 MB，保留 2 个轮转备份）。
 - 同一数据目录的采集实例互斥由 `collector.lock` 保证：第二个采集进程会打印持有者 PID 并退出，不会出现两个采集器写同一份统计元数据。
 
@@ -345,11 +346,27 @@ clash-traffic-monitor proxy switch 日本02 [--group 宝妈云]
 | `web_host` / `web_port` | 字符串 / 整数 | 看板监听地址与端口（`1 ~ 65535`） |
 | `process_matching` | 布尔 | 是否开启应用识别 |
 | `db_path` | 字符串 | SQLite 文件路径 |
+| `proxy` | 对象 | 代理模式设置，字段见下表（未知字段会被拒绝） |
 | `guard` | 对象 | 代理守护设置，字段见下表（未知字段会被拒绝） |
 | `alerts` | 对象 | 提醒与系统通知设置，字段见下表（未知字段会被拒绝） |
 | `subscriptions` | 对象 | 订阅自动更新与快照调度设置，字段见下表（未知字段会被拒绝） |
 | `autostart` | 对象 | 开机自启声明（`enabled` 布尔，默认 `false`；实际安装由 `launchd` 子命令或菜单栏勾选管理） |
 | `update_check` | 对象 | 应用内更新检查设置，字段见下表（未知字段会被拒绝） |
+
+`proxy` 字段（代理模式，均可省略）：
+
+| 字段 | 类型 | 默认 | 说明 |
+| --- | --- | --- | --- |
+| `mode` | 字符串 | `attached` | `attached`：依附 Clash Verge（现状，默认）；`managed`：托管 mihomo 内核（P2-M1 实验性，见下文「托管代理模式」） |
+| `kernel_path` | 字符串 | 空（按需下载） | 手动指定的内核二进制路径；留空时首次启用托管模式自动从 mihomo Releases 下载（sha256 校验）到 `<数据目录>/kernel/bin/` |
+
+托管代理模式（`proxy.mode = "managed"`，P2-M1 实验性）：
+
+- 本工具自行启动 / 停止 mihomo 内核子进程（锁定 `v1.19.17`，独立进程组，`kernel.lock` 防双内核），通过 localhost 控制接口驱动，统计、守护、看板能力与依附模式完全一致；
+- 内核配置由 `config_gen` 生成到 `<数据目录>/kernel/config.yaml`：代理端口从 7899 起自动避让占用，控制接口绑定 127.0.0.1 + 随机端口与 secret（`kernel-info.json`，0600），`proxy-providers` 直接指向订阅 URL，内置保守规则（局域网 / 国内直连、其余走代理）；
+- `proxy ensure` / `stop` 语义：managed 的「开启代理」= 启动内核 + 设置系统代理（`networksetup`，需要授权时走管理员授权）；「关闭代理」= 先清系统代理、再停内核（不留悬空指向）；内核崩溃由守护循环按指数退避自动重启，连续失败发提醒；
+- `run` / `app` 启动时自动拉起内核、退出时自动停内核并清系统代理；`doctor` 新增 `[6a] 托管模式自检`；`proxy status` 显示当前代理模式；
+- 首次启动需联网下载内核（约 12 MB 压缩包）与 geoip 数据；内核日志在 `<数据目录>/kernel/kernel.log`（轮转，不含订阅 URL 与 secret）。订阅管理 / 托管订阅库仍在 P2-M2 规划中（见 `docs/P2-standalone-proxy-feasibility.md`）。
 
 `guard` 字段（均可省略，省略时取默认值）：
 
@@ -800,7 +817,7 @@ sqlite3 "$HOME/Library/Application Support/clash-verge-traffic-monitor/traffic.d
 .venv/bin/python -m unittest tests.test_analytics -v
 ```
 
-覆盖范围：应用与站点规范化、订阅索引与重名消歧、配置合并与校验（含 `guard` / `alerts` / `subscriptions` 配置块）、控制接口候选发现、连接解析与去隐私化、采集器应用识别 / 实时速率 / 失败恢复 / 常驻循环 / 保留策略、SQLite 存储与并发读写、统计口径（总览 / 趋势 / 排行 / 明细 / CSV / 夏令时边界）、Web 接口与安全响应头、代理守护（`system_control` 系统层命令模拟与代理开关解析；`guard` 状态采样 / 分类 / `ensure` / `fix` / `stop` / 冷却限流 / 事件记录 / 后台循环 / 节点与延迟辅助 / 自动守护策略（防抖、触发、冷却、上限、热更新）；`autostart` LaunchAgent 安装 / 卸载 / 状态；`POST /api/proxy/action` 令牌、来源、Content-Type、体积与错误码；`proxy` 子命令输出与参数；状态转移与动作结果接入提醒；`launchd` 子命令与策略开关 `/api/guard/policy`；手动关闭标记持久化、探测异常 `degraded`、TUN 识别与上限提醒）、日报 / 周报（自然日与自然周周期解析、汇总与环比、Markdown / CSV 渲染、`/api/report`）、应用内更新检查（版本比较、24 小时缓存、失败静默、`/api/update` 与配置开关）、订阅管理（`profiles.py` 的 URL / 名称 / UA / uid 校验、状态快照脱敏与解析异常、新增 / 更新 / 设为当前 / 删除的写盘内容、备份与裁剪、GUI 退出失败中止、重启失败与超时、未运行不重启、忙碌互斥）、订阅扩展（`usage_forecast` 消耗预测与降采样、快照记录与冷却、余量与到期标记、备份列表与校验、`restore` 往返 / 无效内容 / 订阅缺失、自动更新到期判断 / GUI 运行跳过 / 禁用 / 忙碌 / 失败重试与退避 / 调度线程起停）、提醒（规则与冷却、持久化去重、动作结果、菜单栏摘要、AppleScript 转义、配置校验、`/api/notifications`）、单实例锁与信号唤起、菜单栏速率与代理菜单格式化、`app` 参数、边界与错误输入。共 401 个用例（`tests/test_update_check.py`、新版 `test_guard_policy.py`、新版 `test_analytics.py` 报表用例与 `tests/test_web.py` 新接口用例为近期新增，`tests/test_config.py` / `tests/test_notifications.py` 同步扩展）。
+覆盖范围：应用与站点规范化、订阅索引与重名消歧、配置合并与校验（含 `guard` / `alerts` / `subscriptions` 配置块）、控制接口候选发现、连接解析与去隐私化、采集器应用识别 / 实时速率 / 失败恢复 / 常驻循环 / 保留策略、SQLite 存储与并发读写、统计口径（总览 / 趋势 / 排行 / 明细 / CSV / 夏令时边界）、Web 接口与安全响应头、代理守护（`system_control` 系统层命令模拟与代理开关解析；`guard` 状态采样 / 分类 / `ensure` / `fix` / `stop` / 冷却限流 / 事件记录 / 后台循环 / 节点与延迟辅助 / 自动守护策略（防抖、触发、冷却、上限、热更新）；`autostart` LaunchAgent 安装 / 卸载 / 状态；`POST /api/proxy/action` 令牌、来源、Content-Type、体积与错误码；`proxy` 子命令输出与参数；状态转移与动作结果接入提醒；`launchd` 子命令与策略开关 `/api/guard/policy`；手动关闭标记持久化、探测异常 `degraded`、TUN 识别与上限提醒）、日报 / 周报（自然日与自然周周期解析、汇总与环比、Markdown / CSV 渲染、`/api/report`）、应用内更新检查（版本比较、24 小时缓存、失败静默、`/api/update` 与配置开关）、订阅管理（`profiles.py` 的 URL / 名称 / UA / uid 校验、状态快照脱敏与解析异常、新增 / 更新 / 设为当前 / 删除的写盘内容、备份与裁剪、GUI 退出失败中止、重启失败与超时、未运行不重启、忙碌互斥）、订阅扩展（`usage_forecast` 消耗预测与降采样、快照记录与冷却、余量与到期标记、备份列表与校验、`restore` 往返 / 无效内容 / 订阅缺失、自动更新到期判断 / GUI 运行跳过 / 禁用 / 忙碌 / 失败重试与退避 / 调度线程起停）、提醒（规则与冷却、持久化去重、动作结果、菜单栏摘要、AppleScript 转义、配置校验、`/api/notifications`）、单实例锁与信号唤起、菜单栏速率与代理菜单格式化、`app` 参数、边界与错误输入。共 468 个用例（`tests/test_config_gen.py`、`tests/test_kernel.py`、`tests/test_kernel_fetch.py` 为托管模式新增，`tests/test_guard.py` 含 managed 分支用例，`tests/test_config.py` 含 `proxy` 块用例；`tests/test_update_check.py`、新版 `test_guard_policy.py`、新版 `test_analytics.py` 报表用例与 `tests/test_web.py` 新接口用例为近期新增，`tests/test_config.py` / `tests/test_notifications.py` 同步扩展）。
 
 本次交付还在真实 Clash Verge 环境用无头 Chromium 对看板做了端到端自检：既有看板交互 54 项断言在打包应用上全部通过（54/54）；代理守护面板 21 项断言（状态展示、`重新检测`、两段式关闭确认、5 秒复位、移动端无横向溢出、无 JS / 控制台错误）中 20 项通过——唯一未通过项是脚本把当前节点名硬编码为测试当时的 `日本03`，而本次环境实际为 `日本02`，属环境差异；并完成真实往返验收：`proxy stop --yes`（关闭 Ethernet 的 web / socks 系统代理并退出 Clash Verge，无需管理员授权）→ 看板显示「代理未开启」→ 点击「开启代理」重启 Clash Verge 并恢复为「代理正常」→ 再经看板两段式确认关闭、再开启（14 项断言全部通过）；`proxy status` / `nodes` / `delay` / `switch` 与 `doctor` 均在真实环境验证。测试脚本未随仓库分发。
 

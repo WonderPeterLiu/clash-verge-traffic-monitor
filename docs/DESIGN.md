@@ -427,8 +427,19 @@ ok               = vpn_on and online
 - 系统代理读取：`list_network_services()` 解析 `networksetup -listallnetworkservices`（跳过表头、`*` 开头与含 `denotes` 行）；`proxy_info(service, kind) -> (enabled, server, port)` 解析 `-getwebproxy` / `-getsocksfirewallproxy`，正则使用 `[ \t]*`（不能用 `\s*`，否则空 `Server:` 行会跨行匹配到下一行）；`system_proxy_services(port)` 返回所有 web 或 socks 已启用且 `Server ∈ LOOPBACK_SERVERS`、`Port == port` 的服务（去重，保持系统顺序）。
 - `disable_system_proxy(port, authorize=True, auth_timeout=120.0) -> (ok, message)`：无匹配项 → `(True, "系统代理未指向 Clash 端口（无需改动）")`；逐个 `networksetup -setwebproxystate|-setsocksfirewallproxystate <service> off`（只关开关，保留 Server/Port 字符串）；复查若仍有匹配项且 `authorize=True`，用 `osascript -e 'do shell script "<quoted commands>" with administrator privileges'` 弹一次授权执行；`stderr` 含 `cancel` 或 `-128` → `(False, "已取消管理员授权，系统代理未更改（Clash Verge 保持运行）。")`；其他失败带错误摘要；授权后复查仍有残留 → False。`authorize=False` 时不弹授权，直接返回需要管理员权限的失败说明。
 - `is_supported()`：`sys.platform == "darwin"`。不修改任何 Clash 配置文件。
+- `enable_system_proxy(port, authorize=True, auth_timeout=120.0) -> (ok, message)`（managed 模式专用）：对所有网络服务写入 `networksetup -setwebproxy|-setsecurewebproxy|-setsocksfirewallproxy <service> 127.0.0.1 <port>`；部分失败且 `authorize=True` 时仅对失败服务经一次 osascript 管理员授权重试；无网络服务返回失败说明。
 
-### 3.13b `autostart.py` — 开机自启 LaunchAgent 管理
+### 3.13b `config_gen.py` / `kernel_fetch.py` / `kernel.py` — 托管代理模式（P2-M1）
+
+`proxy.mode = "managed"` 时本工具托管 mihomo 内核子进程（锁定 `v1.19.17` / `a001b1b`，常量在 `config.py`；合规说明见 `THIRD_PARTY_NOTICES.md`）：
+
+- `config_gen.py`：`build_kernel_config()` 生成内核配置字典——`mixed-port` 由 `find_mixed_port()` 从 7899 起探测占用；`external-controller` 绑定 `127.0.0.1:<随机端口>` + `generate_secret()`（`secrets.token_urlsafe(24)`）；`find-process-mode: always`、`profile.store-selected: true`、`bind-address: 127.0.0.1`；节点用 `proxy-providers` 直接指向订阅 URL（不解析订阅），provider 名清洗去重；策略组骨架「自动选择（url-test）/ 手动选择（select）/ 代理（select）」；保守规则（回环与私有网段、`GEOIP,CN` 直连、`MATCH,代理`）；无订阅时直连兜底启动。`write_kernel_config()` 原子写入 `kernel/config.yaml` 与 `kernel-info.json`（均 0600，后者存 version / 端口 / secret 供启动复用）；`validate_kernel_config()` 校验关键字段。
+- `kernel_fetch.py`：`fetch_kernel()` 按需下载 `mihomo-darwin-<arch>-<version>.gz`（`url_opener` 可注入），gz 与解压后双重 sha256 校验（官方附件实测值表）；已存在且校验通过跳过；校验失败不重试，网络错误按 `retries` 重试，最终失败经 AlertCenter 提醒并提示 `proxy.kernel_path` 兜底；临时文件原子替换、`chmod 0755`。
+- `kernel.py`：`KernelManager` 以 `Popen([binary, -d kernel_dir, -f config.yaml], start_new_session=True)` 启动独立进程组，`kernel.lock`（复用 `SingleInstanceLock`）防双内核；启动后轮询 `/version`（`start_timeout_seconds` 默认 30 秒，为首启 geoip 下载留时），进程早退 / 健康检查超时 / 内核缺失分别报 `start_failed` / `start_timeout` / `kernel_missing`，失败自动释放锁；`stop()` 先 SIGTERM（进程组）超时 SIGKILL 并释放锁；`ensure_alive()` 供守护循环周期调用——崩溃后指数退避重启（2s → 30s 封顶），连续 3 次失败发 err 提醒、恢复发 info 提醒；`kernel.log` 按 app.log 策略轮转（不含订阅 URL 与 secret）；`control_endpoint()` / `managed_port()` 供 guard 与看板复用 kernel-info 端点。
+- `guard.py` 双模式：`proxy_mode` 取自 `settings.proxy`（默认 attached）；managed 下 `_action_ensure` = 启动内核（`already_running` 视为就绪）→ `enable_system_proxy` → 等待 `proxy_active`，`_action_stop` = 先 `disable_system_proxy`（防悬空指向，失败则不停内核）再停内核；`_discover_client` / `_resolve_port` / `_initial_port_hint` 优先使用 kernel-info 端点与端口；`_loop_sample` 接入 `ensure_alive()`；快照新增 `proxy_mode` 字段。attached 行为不变。
+- `cli.py`：`run` / `app` 启动时 `_managed_kernel_startup()`（失败仅提示，不阻断看板），退出时 `_managed_kernel_shutdown()`（先停内核、再清指向托管端口的系统代理）；`doctor` 新增 `[6a] 托管模式自检`（二进制 / 配置 / 端口）；`proxy status` 显示代理模式。
+
+### 3.13c `autostart.py` — 开机自启 LaunchAgent 管理
 
 - 仅管理本应用自己的用户级 LaunchAgent：`~/Library/LaunchAgents/com.wonderpeterliu.clash-traffic-monitor.plist`，不触碰其他 Agent / Daemon，不改系统级配置。
 - `default_program_arguments()`：打包运行（`sys.frozen`）指向当前二进制 + `app` 参数；源码运行为 `python -m clash_traffic_monitor app`。
