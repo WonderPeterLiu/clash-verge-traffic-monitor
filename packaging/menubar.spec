@@ -32,7 +32,8 @@ hiddenimports = (
 
 datas = [
     (str(STATIC / "index.html"), "clash_traffic_monitor/static"),
-    (str(STATIC / "app.icns"), "clash_traffic_monitor/static"),
+    # app.icns 已作为 BUNDLE 图标写入 Info.plist / Resources/app.icns，
+    # 无需再复制到 static/ 目录（避免包内重复一份 ~666KB）
     (str(STATIC / "menubar.png"), "clash_traffic_monitor/static"),
     (str(STATIC / "menubar@2x.png"), "clash_traffic_monitor/static"),
 ]
@@ -46,9 +47,29 @@ a = Analysis(
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],
-    excludes=["tkinter", "PIL", "numpy", "pytest", "matplotlib", "IPython"],
+    excludes=[
+        "tkinter",
+        "PIL",
+        "numpy",
+        "pytest",
+        "matplotlib",
+        "IPython",
+        # 应用未使用的标准库 / PyObjC 附属模块（减小 PYZ 体积）
+        # 注：guard.py 使用 concurrent.futures.ThreadPoolExecutor，concurrent 需保留
+        "multiprocessing",
+        "concurrent.futures.process",
+        "decimal",
+        "_pydecimal",
+        "statistics",
+        "fractions",
+        "xmlrpc",
+        "tarfile",
+        "sqlite3.dump",
+        "sqlite3.__main__",
+    ],
     noarchive=False,
-    optimize=0,
+    # -OO：去除文档字符串与 assert，减小字节码体积
+    optimize=2,
 )
 pyz = PYZ(a.pure)
 

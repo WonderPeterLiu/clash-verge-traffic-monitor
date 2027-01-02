@@ -166,7 +166,7 @@ uv pip install --python .appenv/bin/python PyYAML pyobjc-framework-Cocoa pyobjc-
 ./packaging/build_app.sh
 ```
 
-脚本依次执行：PyInstaller 按 `packaging/menubar.spec` 生成 onedir `.app` → 清理 `dist/` 中未打包的 onedir 目录 → ad-hoc 重新签名并校验 → 用 `ditto` 生成 `dist/Clash 流量监控-1.0.0-macOS-<arch>.zip` → 用 `hdiutil` 生成同名 `.dmg`。版本号统一取自 `clash_traffic_monitor/config.py` 的 `__version__`（`build_app.sh` 与 `menubar.spec` 共同读取）。若提示缺少 `app.icns`，先按下文「应用图标」运行 `python3 packaging/build_icons.py`。
+脚本依次执行：PyInstaller 按 `packaging/menubar.spec` 生成 onedir `.app` → 清理 `dist/` 中未打包的 onedir 目录 → 对 `Contents/Frameworks` 内 `.dylib` / `.so` 执行 `strip -x` 去除本地符号表 → ad-hoc 重新签名并校验 → 用 `ditto` 生成 `dist/Clash 流量监控-1.0.0-macOS-<arch>.zip` → 用 `hdiutil -format ULFO` 生成同名 `.dmg`。版本号统一取自 `clash_traffic_monitor/config.py` 的 `__version__`（`build_app.sh` 与 `menubar.spec` 共同读取）。若提示缺少 `app.icns`，先按下文「应用图标」运行 `python3 packaging/build_icons.py`。
 
 自动发布：推送 `v<版本号>` 标签（需与 `config.py` 的 `__version__` 一致），或在 Actions 页手动触发 `Release` 工作流；CI 在 `macos-latest` + Python 3.13 上依次执行单测、版本一致性校验、`build_icons.py`、`build_app.sh`，并从 `CHANGELOG.md` 提取该版本说明（无对应小节时回退 `[Unreleased]`），用 `gh release create` 把 `.zip` 与 `.dmg` 附到同名 Release。
 
@@ -174,7 +174,8 @@ uv pip install --python .appenv/bin/python PyYAML pyobjc-framework-Cocoa pyobjc-
 
 - `packaging/macos_app_entry.py` 是 `.app` 入口，固定传入 `app` 子命令；
 - Info.plist 关键项：`LSUIElement=true`（不占 Dock）、`CFBundleIdentifier=local.clash-verge-traffic-monitor`、`NSAppTransportSecurity.NSAllowsLocalNetworking=true`（允许 WKWebView 加载回环 HTTP 看板）；
-- 静态资源（`index.html`、`app.icns`、`menubar.png`、`menubar@2x.png`）作为包数据放入 `Contents/Resources/clash_traffic_monitor/static/`；`PyYAML`、`objc`、`AppKit`、`Foundation`、`WebKit` 由 PyInstaller 自动收集；
+- 静态资源（`index.html`、`menubar.png`、`menubar@2x.png`）作为包数据放入 `Contents/Resources/clash_traffic_monitor/static/`；`app.icns` 仅作为 `BUNDLE` 图标写入 `Contents/Resources/app.icns`（不在 `static/` 重复一份）；`PyYAML`、`objc`、`AppKit`、`Foundation`、`WebKit` 由 PyInstaller 自动收集；
+- 安装包瘦身：`menubar.spec` 使用 `optimize=2`（去掉文档字符串与 assert）并排除未使用模块（`multiprocessing`、`decimal`、`statistics`、`xmlrpc`、`tarfile` 等）；`build_app.sh` 仅对 `Contents/Frameworks` 下的 `.dylib` / `.so` 执行 `strip -x`（主可执行文件尾部由 PyInstaller 追加了 PYZ 归档，不能 strip）；DMG 使用 ULFO（LZFSE，macOS 10.11+ 原生支持，本应用最低要求 macOS 12）。当前产物约：`.app` 21 MB、`.zip` 10.2 MB、`.dmg` 10.3 MB；
 - 预构建包为 Apple Silicon（arm64）、ad-hoc 签名、未公证，适用于本机；Intel Mac 需在 Intel 机器上重新执行打包脚本；
 - 分发给他人需要 Apple Developer ID 签名与公证，否则 Gatekeeper 会拦截。
 

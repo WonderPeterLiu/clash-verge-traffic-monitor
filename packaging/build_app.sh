@@ -30,6 +30,10 @@ fi
 # BUNDLE 组装完成后，PyInstaller 会在 dist/ 下留下未打包的 onedir 目录，清理掉
 rm -rf "dist/clash-traffic-monitor-app" "${ZIP}" "${DMG}"
 
+# 去除 Frameworks 内动态库与扩展模块的本地符号表（约减 2MB）；可执行文件本身
+# 尾部由 PyInstaller 追加了 PYZ 归档，绝不能 strip，否则会破坏归档。
+find "${APP}/Contents/Frameworks" -type f \( -name "*.dylib" -o -name "*.so" \) -exec strip -x {} +
+
 # ad-hoc 签名并校验
 codesign --force --deep --sign - "${APP}"
 codesign --verify --deep --strict --verbose=2 "${APP}"
@@ -43,7 +47,8 @@ rm -rf "${DMG_STAGE}"
 mkdir -p "${DMG_STAGE}"
 ditto "${APP}" "${DMG_STAGE}/${APP_NAME}.app"
 ln -s /Applications "${DMG_STAGE}/Applications"
-hdiutil create -quiet -volname "${APP_NAME}" -srcfolder "${DMG_STAGE}" -ov -format UDZO "${DMG}"
+# ULFO（LZFSE）比 UDZO 约小 1MB，macOS 10.11+ 原生支持（本应用最低要求 macOS 12）
+hdiutil create -quiet -volname "${APP_NAME}" -srcfolder "${DMG_STAGE}" -ov -format ULFO "${DMG}"
 rm -rf "${DMG_STAGE}"
 
 echo "已生成应用：${APP}"

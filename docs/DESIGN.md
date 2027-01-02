@@ -529,10 +529,10 @@ Clash 流量监控.app/
 
 **打包配置 `packaging/menubar.spec`**
 
-- `Analysis`：入口 `packaging/macos_app_entry.py`；`datas` 打入上述静态资源；`hiddenimports` 通过 `collect_submodules()` 收集 `objc / AppKit / Foundation / WebKit`；`excludes` 排除 `tkinter / PIL / numpy / pytest / matplotlib / IPython`。
+- `Analysis`：入口 `packaging/macos_app_entry.py`；`datas` 打入 `index.html` / 菜单栏模板图（`app.icns` 只作为 `BUNDLE` 图标，不再复制到 `static/`）；`hiddenimports` 通过 `collect_submodules()` 收集 `objc / AppKit / Foundation / WebKit`；`excludes` 排除 `tkinter / PIL / numpy / pytest / matplotlib / IPython` 以及未使用的 `multiprocessing`、`concurrent.futures.process`、`decimal`、`_pydecimal`、`statistics`、`fractions`、`xmlrpc`、`tarfile`、`sqlite3.dump`、`sqlite3.__main__`（`concurrent.futures` 本身保留，`guard.py` 使用 `ThreadPoolExecutor`；`numbers` / `PyObjCTools` 为 PyObjC 导入链所需，不可排除）；`optimize=2`（`-OO`，去除文档字符串与 `assert`）。
 - `EXE(console=False, name="clash-traffic-monitor-app")` + `COLLECT` + `BUNDLE(name="Clash 流量监控.app")`。
 - `Info.plist` 关键项：`CFBundleIdentifier=local.clash-verge-traffic-monitor`、`CFBundleShortVersionString=1.0.0`、`LSUIElement=true`、`LSMinimumSystemVersion=12.0`、`NSHighResolutionCapable=true`、`NSAppTransportSecurity={"NSAllowsLocalNetworking": true}`（允许 `WKWebView` 访问回环 HTTP 看板）。
-- `packaging/build_app.sh`：从 `config.py` 的 `__version__` 解析版本号 → `PyInstaller --noconfirm --clean` → 删除 `dist/` 中多余的 onedir 目录 → `codesign --force --deep --sign -`（ad-hoc）→ `codesign --verify --deep --strict` → `ditto -c -k --sequesterRsrc --keepParent` 生成 `dist/Clash 流量监控-<version>-macOS-<arch>.zip` → `hdiutil create -format UDZO` 生成同名 `.dmg`；`menubar.spec` 的 `APP_VERSION` 同样从 `__version__` 读取，形成单一版本来源。
+- `packaging/build_app.sh`：从 `config.py` 的 `__version__` 解析版本号 → `PyInstaller --noconfirm --clean` → 删除 `dist/` 中多余的 onedir 目录 → 对 `Contents/Frameworks` 内 `.dylib` / `.so` 执行 `strip -x`（约减 2.3 MB；`Contents/MacOS` 主可执行文件尾部由 PyInstaller 追加 PYZ 归档，不能 strip）→ `codesign --force --deep --sign -`（ad-hoc）→ `codesign --verify --deep --strict` → `ditto -c -k --sequesterRsrc --keepParent` 生成 `dist/Clash 流量监控-<version>-macOS-<arch>.zip` → `hdiutil create -format ULFO`（LZFSE，比 UDZO 约小 1 MB）生成同名 `.dmg`（镜像内含 `/Applications` 快捷方式）；`menubar.spec` 的 `APP_VERSION` 同样从 `__version__` 读取，形成单一版本来源。
 - 图标由 `packaging/build_icons.py` 生成：1024 母版（蓝青渐变圆角方形 + 4 根上升圆角柱，末柱琥珀色；柱下柔和投影）→ 10 个 iconset 尺寸 → `iconutil -c icns` 输出 `static/app.icns`；同时输出菜单栏模板图。
 - 运行期不依赖源码树：包内静态资源经 `Path(__file__).parent / "static"` 定位（PyInstaller 重定向至 `Contents/Resources/clash_traffic_monitor/static`）。
 - 已知约束：
