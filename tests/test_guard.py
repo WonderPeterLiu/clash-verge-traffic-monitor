@@ -9,6 +9,7 @@ from unittest import mock
 
 from clash_traffic_monitor.clash_api import ClashAPIError, ClashEndpoint
 from clash_traffic_monitor.config import MonitorSettings
+from clash_traffic_monitor.config_gen import read_kernel_info
 from clash_traffic_monitor.guard import (
     GuardError,
     ProxyGuard,
@@ -200,6 +201,7 @@ class FakeKernel:
         controller_port: int = 23456,
         start_error: Exception | None = None,
         stop_result: bool = True,
+        kernel_dir: Path | None = None,
     ) -> None:
         self._running = running
         self.port = port
@@ -209,6 +211,27 @@ class FakeKernel:
         self.start_calls = 0
         self.stop_calls = 0
         self.ensure_alive_calls = 0
+        # prepare_managed_kernel 需要真实的目录布局：bin/ 内预置哑二进制（跳过下载），
+        # config.yaml 默认缺失（首次 prepare 会真实生成一次）。
+        self.kernel_dir = Path(kernel_dir or tempfile.mkdtemp(prefix="cvtm-fake-kernel-"))
+        self.kernel_dir.mkdir(parents=True, exist_ok=True)
+        (self.kernel_dir / "bin").mkdir(exist_ok=True)
+        self._binary = self.kernel_dir / "bin" / "mihomo-arm64"
+        self._binary.write_bytes(b"fake")
+        self._binary_override = False
+        self.fetch_requested = False
+
+    @property
+    def binary_path(self) -> Path:
+        return self._binary
+
+    @property
+    def has_binary_override(self) -> bool:
+        return self._binary_override
+
+    @property
+    def config_path(self) -> Path:
+        return self.kernel_dir / "config.yaml"
 
     def is_running(self) -> bool:
         return self._running
@@ -1054,11 +1077,13 @@ class ManagedModeTests(GuardTestBase):
         kernel: FakeKernel | None = None,
         controller: FakeController | None = None,
         client: FakeClient | None = None,
+        clash_dir: Path | None = None,
     ) -> tuple[ProxyGuard, FakeController, FakeClient, FakeKernel]:
         kernel = kernel or FakeKernel()
         guard, controller, client = self.make_guard(
             controller=controller,
             client=client,
+            clash_dir=clash_dir,
             proxy_cfg={"mode": "managed", "kernel_path": ""},
             kernel=kernel,
         )
@@ -1092,8 +1117,69 @@ class ManagedModeTests(GuardTestBase):
         result = guard.execute("ensure")
         self.assertFalse(result.ok)
         self.assertEqual(result.code, "kernel_start_failed")
-        self.assertEqual(controller.enable_calls, [])
         self.assertEqual(result.detail.get("kernel_code"), "kernel_missing")
+        self.assertEqual(controller.enable_calls, [])
+
+    def test_prepare_generates_kernel_config(self) -> None:
+        """二进制就绪且配置缺失时：prepare 只生成配置，不触发下载。"""
+        guard, _, _, kernel = self.make_managed()
+        error = guard.prepare_managed_kernel()
+        self.assertIsNone(error)
+        self.assertTrue(kernel.config_path.is_file())
+        info = read_kernel_info(kernel.kernel_dir)
+        self.assertIsNotNone(info)
+        self.assertIn("proxies", kernel.config_path.read_text(encoding="utf-8"))
+
+    def test_prepare_downloads_missing_binary(self) -> None:
+        """二进制缺失且非手动指定时：prepare 触发按需下载。"""
+        guard, _, _, kernel = self.make_managed()
+        kernel._binary.unlink()
+        with mock.patch(
+            "clash_traffic_monitor.guard.fetch_kernel", return_value=kernel._binary
+        ) as fake_fetch:
+            error = guard.prepare_managed_kernel()
+        self.assertIsNone(error)
+        self.assertEqual(fake_fetch.call_count, 1)
+        self.assertEqual(fake_fetch.call_args.args[0], kernel.kernel_dir / "bin")
+
+    def test_prepare_skips_download_when_override_missing(self) -> None:
+        """proxy.kernel_path 指定的二进制缺失时不自动下载，直接报错。"""
+        guard, _, _, kernel = self.make_managed()
+        kernel._binary_override = True
+        kernel._binary.unlink()
+        error = guard.prepare_managed_kernel()
+        self.assertIsNotNone(error)
+        self.assertIn("内核不存在", error)
+
+    def test_prepare_builds_providers_from_subscriptions(self) -> None:
+        """有 Clash Verge 订阅目录时：remote 订阅转为 provider（local 跳过）。"""
+        clash_dir = self.tmp / "verge"
+        profiles_dir = clash_dir / "profiles"
+        profiles_dir.mkdir(parents=True)
+        (profiles_dir / "sub-a.yaml").write_text(
+            "proxies:\n  - name: 节点A\n    type: ss\n", encoding="utf-8"
+        )
+        (clash_dir / "profiles.yaml").write_text(
+            "current: uid-a\n"
+            "items:\n"
+            "  - uid: uid-a\n"
+            "    name: 机场A\n"
+            "    type: remote\n"
+            "    url: https://example.test/sub-a.yaml\n"
+            "    file: sub-a.yaml\n"
+            "  - uid: uid-b\n"
+            "    name: 本地备份\n"
+            "    type: local\n"
+            "    file: local-b.yaml\n",
+            encoding="utf-8",
+        )
+        guard, _, _, kernel = self.make_managed(clash_dir=clash_dir)
+        error = guard.prepare_managed_kernel()
+        self.assertIsNone(error)
+        text = kernel.config_path.read_text(encoding="utf-8")
+        self.assertIn("proxy-providers", text)  # 中文订阅名清洗后作 provider 键
+        self.assertIn("https://example.test/sub-a.yaml", text)
+        self.assertNotIn("本地备份", text)
 
     def test_ensure_managed_skips_start_when_running(self) -> None:
         kernel = FakeKernel(running=True)

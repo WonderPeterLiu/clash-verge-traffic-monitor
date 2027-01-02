@@ -58,6 +58,7 @@ class SubscriptionProfile:
     order: int
     nodes: frozenset[str] = field(default_factory=frozenset)
     groups: frozenset[str] = field(default_factory=frozenset)
+    url: str = ""  # remote 订阅原始 URL；local 订阅为空（托管内核 provider 用）
 
 
 @dataclass
@@ -182,6 +183,7 @@ def load_subscription_index(clash_dir: Path) -> SubscriptionIndex:
                 order=order,
                 nodes=frozenset(nodes),
                 groups=frozenset(groups),
+                url=str(item.get("url") or "") if item_type == "remote" else "",
             )
         )
 

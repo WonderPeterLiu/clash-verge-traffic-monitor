@@ -92,6 +92,11 @@ class KernelManager:
     # ------------------------------------------------------------------
 
     @property
+    def has_binary_override(self) -> bool:
+        """binary_path 是否来自 proxy.kernel_path 手动指定（缺文件时不自动下载）。"""
+        return self._binary_override is not None
+
+    @property
     def binary_path(self) -> Path:
         if self._binary_override is not None:
             return self._binary_override

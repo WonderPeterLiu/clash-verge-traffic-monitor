@@ -315,7 +315,7 @@ class CliLifecycleTests(unittest.TestCase):
         from clash_traffic_monitor import cli
 
         kernel = self._Kernel()
-        guard = SimpleNamespace(kernel=kernel)
+        guard = SimpleNamespace(kernel=kernel, prepare_managed_kernel=lambda: None)
         cli._managed_kernel_startup(guard)
         self.assertEqual(kernel.start_calls, 1)
         cli._managed_kernel_startup(guard)  # 已运行时不重复启动

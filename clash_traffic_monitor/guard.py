@@ -37,8 +37,15 @@ from .config import (
     normalize_controller,
     read_runtime_configs,
 )
+from .config_gen import (
+    SubscriptionProvider,
+    read_kernel_info,
+    write_kernel_config,
+)
 from .kernel import KernelError, KernelManager
+from .kernel_fetch import KernelFetchError, fetch_kernel
 from .storage import Storage, StorageError
+from .subscriptions import load_subscription_index
 from .system_control import MacSystemController
 
 logger = logging.getLogger(__name__)
@@ -1226,11 +1233,60 @@ class ProxyGuard:
             "请检查 Clash Verge 是否正常运行、订阅是否已加载。",
         )
 
+    def _collect_subscription_providers(self) -> list[SubscriptionProvider]:
+        """从 Clash Verge 订阅索引收集托管内核的 proxy-provider 定义。"""
+        if not self.settings.clash_dir:
+            return []
+        index = load_subscription_index(self.settings.clash_dir)
+        providers: list[SubscriptionProvider] = []
+        for profile in index.profiles:
+            if profile.url:
+                providers.append(SubscriptionProvider(name=profile.name, url=profile.url))
+        return providers
+
+    def prepare_managed_kernel(self) -> str | None:
+        """托管模式启动前准备：按需下载内核二进制并生成内核配置。
+
+        返回 None 表示就绪；否则返回可直接展示的错误信息（不抛异常，
+        调用方决定是否阻断启动）。
+        """
+        kernel = self.kernel
+        if kernel is None:
+            return None
+        try:
+            binary = kernel.binary_path
+            if not binary.is_file():
+                if kernel.has_binary_override:
+                    return f"内核不存在：{binary}（proxy.kernel_path 指定的路径）"
+                logger.info("托管内核缺失，开始按需下载：%s", binary)
+                fetch_kernel(kernel.kernel_dir / "bin", alerts=self.alerts)
+            if not kernel.config_path.is_file() or not read_kernel_info(kernel.kernel_dir):
+                providers = self._collect_subscription_providers()
+                logger.info(
+                    "生成托管内核配置（订阅 provider %d 个）：%s", len(providers), kernel.config_path
+                )
+                write_kernel_config(kernel.kernel_dir, providers)
+            return None
+        except KernelFetchError as exc:
+            logger.warning("托管内核下载失败：%s", exc)
+            return str(exc)
+        except (ConfigError, OSError) as exc:
+            logger.warning("托管内核准备失败：%s", exc)
+            return str(exc)
+
     def _action_ensure_managed(self) -> GuardActionResult:
         """托管模式开启代理：启动/保活内核 → 设置系统代理 → 等待生效。"""
         assert self.kernel is not None
         port = self.kernel.managed_port() or DEFAULT_MIXED_PORT
         if not self.kernel.is_running():
+            prep_error = self.prepare_managed_kernel()
+            if prep_error:
+                return GuardActionResult(
+                    False,
+                    "kernel_start_failed",
+                    f"托管内核启动失败：{prep_error}",
+                    {"kernel_code": "prepare_failed"},
+                )
             try:
                 self.kernel.start()
             except KernelError as exc:

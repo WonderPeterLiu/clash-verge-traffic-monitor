@@ -235,6 +235,10 @@ def _managed_kernel_startup(guard: ProxyGuard | None) -> None:
     """managed 模式：随 run/app 启动托管内核（失败仅提示，不阻断看板启动）。"""
     if guard is None or guard.kernel is None or guard.kernel.is_running():
         return
+    prep_error = guard.prepare_managed_kernel()
+    if prep_error:
+        print(f"托管内核启动失败：{prep_error}", flush=True)
+        return
     try:
         guard.kernel.start()
         print(f"托管内核已启动（mixed-port {guard.kernel.managed_port()}）。", flush=True)
