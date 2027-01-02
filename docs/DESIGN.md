@@ -531,7 +531,7 @@ ok               = vpn_on and online
 ```
 Clash 流量监控.app/
 └── Contents/
-    ├── Info.plist                        # LSUIElement、Bundle ID、版本、ATS 本地网络例外
+    ├── Info.plist                        # LSUIElement=false（Dock 图标）、Bundle ID、版本、ATS 本地网络例外
     ├── MacOS/clash-traffic-monitor-app   # 窗口化引导程序（无终端窗口）
     ├── Resources/
     │   ├── app.icns
@@ -553,7 +553,7 @@ Clash 流量监控.app/
 
 - `Analysis`：入口 `packaging/macos_app_entry.py`；`datas` 打入 `index.html` / 菜单栏模板图（`app.icns` 只作为 `BUNDLE` 图标，不再复制到 `static/`）；`hiddenimports` 通过 `collect_submodules()` 收集 `objc / AppKit / Foundation / WebKit`；`excludes` 排除 `tkinter / PIL / numpy / pytest / matplotlib / IPython` 以及未使用的 `multiprocessing`、`concurrent.futures.process`、`decimal`、`_pydecimal`、`statistics`、`fractions`、`xmlrpc`、`tarfile`、`sqlite3.dump`、`sqlite3.__main__`（`concurrent.futures` 本身保留，`guard.py` 使用 `ThreadPoolExecutor`；`numbers` / `PyObjCTools` 为 PyObjC 导入链所需，不可排除）；`optimize=2`（`-OO`，去除文档字符串与 `assert`）。
 - `EXE(console=False, name="clash-traffic-monitor-app")` + `COLLECT` + `BUNDLE(name="Clash 流量监控.app")`。
-- `Info.plist` 关键项：`CFBundleIdentifier=local.clash-verge-traffic-monitor`、`CFBundleShortVersionString=1.0.0`、`LSUIElement=true`、`LSMinimumSystemVersion=12.0`、`NSHighResolutionCapable=true`、`NSAppTransportSecurity={"NSAllowsLocalNetworking": true}`（允许 `WKWebView` 访问回环 HTTP 看板）。
+- `Info.plist` 关键项：`CFBundleIdentifier=local.clash-verge-traffic-monitor`、`CFBundleShortVersionString=1.0.0`、`LSUIElement=false`、`LSMinimumSystemVersion=12.0`、`NSHighResolutionCapable=true`、`NSAppTransportSecurity={"NSAllowsLocalNetworking": true}`（允许 `WKWebView` 访问回环 HTTP 看板）；运行时 `menubar.py` 设置 `NSApplicationActivationPolicyRegular`，Dock 显示图标与运行指示，同时保留顶部菜单栏状态图标。
 - `packaging/build_app.sh`：从 `config.py` 的 `__version__` 解析版本号 → `PyInstaller --noconfirm --clean` → 删除 `dist/` 中多余的 onedir 目录 → 对 `Contents/Frameworks` 内 `.dylib` / `.so` 执行 `strip -x`（约减 2.3 MB；`Contents/MacOS` 主可执行文件尾部由 PyInstaller 追加 PYZ 归档，不能 strip）→ `codesign --force --deep --sign -`（ad-hoc）→ `codesign --verify --deep --strict` → `ditto -c -k --sequesterRsrc --keepParent` 生成 `dist/Clash 流量监控-<version>-macOS-<arch>.zip` → `hdiutil create -format ULFO`（LZFSE，比 UDZO 约小 1 MB）生成同名 `.dmg`（镜像内含 `/Applications` 快捷方式）；`menubar.spec` 的 `APP_VERSION` 同样从 `__version__` 读取，形成单一版本来源。
 - 图标由 `packaging/build_icons.py` 生成：1024 母版（蓝青渐变圆角方形 + 4 根上升圆角柱，末柱琥珀色；柱下柔和投影）→ 10 个 iconset 尺寸 → `iconutil -c icns` 输出 `static/app.icns`；同时输出菜单栏模板图。
 - 运行期不依赖源码树：包内静态资源经 `Path(__file__).parent / "static"` 定位（PyInstaller 重定向至 `Contents/Resources/clash_traffic_monitor/static`）。
@@ -814,7 +814,7 @@ cmd_app
   - 提醒与集成：`test_notifications.py`（22 例）覆盖快照 / 提醒存储接口、`format_bytes`、余量 / 到期规则与冷却、`dedupe_key` 跨重启冷却、代理状态切换（含 `suppressed` 与冷却）、代理动作与订阅动作结果（失败 / 自动成功 / 恢复成功 / 手动成功静默 / 跳过码）、自动动作达每小时上限 warn 提醒的去重与重置、菜单栏摘要缓存窗口、`format_status` 警告标记、AppleScript 字符串转义与通知失败降级、`alerts` / `subscriptions` 配置校验；`test_alert_integration.py`（4 例）覆盖 `ProxyGuard.sample` 状态转移写提醒与弹通知、动作失败提醒、手动成功静默与 `source="auto"` 成功提醒、`_create_alerts` 组装。
   - 报表与更新检查：`test_analytics.py`（31 例，含 `ReportTests`）验证日报总量 / 上一周期环比、周报周一至周一与 ISO 周标签、Markdown / CSV 渲染、非法周期 / 日期 / `top_n` 报错与无数据周期返回空报表；`test_web.py`（17 例）验证 `/api/report` 的 json / md / csv 响应头与附件文件名、非法参数 400，以及 `/api/update` 返回 `UpdateChecker` 结果；`test_update_check.py`（8 例）覆盖版本解析与比较、发现新版本并缓存、同版本 / 旧版本、请求失败静默并缓存、禁用时不发请求、不可解析标签报错与 `fetch_latest_release` 请求参数解析。
 - **真实环境联调**：`doctor` 在 Clash Verge Rev 服务模式（Unix 套接字 + secret）下验证接口可用与守护段输出；`run` 连续采集验证应用名、订阅 / 节点映射与活跃 / 结束状态流转，并对真实控制接口验证 `proxy status` / `nodes` / `delay` 只读命令、无 token 写请求 403、带 token `check` 202、`ensure` 在已开启时不重启进程、`stop` 免管理员授权成功并回到 `off`、从看板确认 `stop → ensure` 往返。看板用无头 Chromium 做端到端断言并截图复核桌面与 390px 移动端布局：代理面板 21 项与真实往返 14 项；订阅管理 / 监控面板交付在真实 Clash Verge 配置（5 个订阅）与真实数据库副本上以只读方式验证。本轮（预测 / 提醒 / 自动更新 / 备份恢复）在临时数据目录 + 真实数据库副本 + 合成订阅配置与种子快照上验证：监控面板 7 张卡片（含提醒卡）、订阅卡片余量 / 到期徽章与 2 条 SVG 消耗曲线、日均消耗与预计可用天数、备份列表 2 条、恢复按钮进入「确认恢复」待确认态（0 次 POST）、三视图 1360px 与 390px 无横向溢出、无 JS / 控制台错误；写操作（`restore` / 自动更新 / 真实订阅更新）未对真实订阅执行。
-- **打包应用真机验证**：从 `dist/Clash 流量监控.app` 与解压后的 zip 启动，验证菜单栏模板图标与实时速率、浮层与完整窗口加载真实看板数据、`app.log` 出现“代理守护启动”与采样摘要、随机端口 `/api/proxy/status` 返回 `running=true` 且 `level=ok`、页面代理面板与动作、单实例唤起、`SIGTERM` 退出后活跃记录为 0 且锁释放、`codesign --verify --deep --strict` 通过、`LSUIElement` 不占 Dock。
+- **打包应用真机验证**：从 `dist/Clash 流量监控.app` 与解压后的 zip 启动，验证菜单栏模板图标与实时速率、浮层与完整窗口加载真实看板数据、`app.log` 出现“代理守护启动”与采样摘要、随机端口 `/api/proxy/status` 返回 `running=true` 且 `level=ok`、页面代理面板与动作、单实例唤起、`SIGTERM` 退出后活跃记录为 0 且锁释放、`codesign --verify --deep --strict` 通过、Dock 图标与运行指示正常且菜单栏图标同时可见。
 - **调整口径或 SQL 时**：优先补充 `test_analytics.py` 的不变式断言，确保六条对账关系继续成立；调整界面或菜单栏时重新运行 `node --check` 与端到端/打包验证；调整守护逻辑时同步 `test_guard.py` / `test_system_control.py` 与真实往返验收（确保结束时 Clash 状态恢复为 `ok`）。
 
 ---

@@ -161,7 +161,7 @@ def run_app(
         ) from exc
 
     app = AppKit.NSApplication.sharedApplication()
-    app.setActivationPolicy_(AppKit.NSApplicationActivationPolicyAccessory)
+    app.setActivationPolicy_(AppKit.NSApplicationActivationPolicyRegular)
     state: dict[str, Any] = {
         "last_title": None,
         "menu_open": False,

@@ -111,7 +111,7 @@ app = BUNDLE(
         "CFBundleDisplayName": APP_NAME,
         "CFBundleShortVersionString": APP_VERSION,
         "CFBundleVersion": APP_VERSION,
-        "LSUIElement": True,
+        "LSUIElement": False,
         "LSMinimumSystemVersion": "12.0",
         "NSHighResolutionCapable": True,
         "NSAppTransportSecurity": {"NSAllowsLocalNetworking": True},

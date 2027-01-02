@@ -120,7 +120,7 @@ xattr -dr com.apple.quarantine "/Applications/Clash 流量监控.app"
 - **左键点击**：弹出 / 收起 440×720 看板浮层（复用移动端卡片布局）。
 - **右键点击**：弹出菜单，可「打开完整看板」「刷新看板」，查看代理状态并执行「重新检测代理 / 开启代理 / 一键修复 / 关闭代理…」，或「退出」。状态行实时显示「代理状态：正常（节点）/ 未开启 / 已开启但无法联网 / 正在…」，当前不可用的动作自动置灰；「关闭代理…」会先弹出确认框。
 - **应用主菜单**：`⌘O` 打开完整看板窗口（1280×860）、`⌘R` 刷新、`⌘Q` 退出。
-- **不占 Dock**（`LSUIElement`）；关闭完整窗口只是隐藏，采集继续；选择「退出」或发送 `SIGTERM` 时停止采集、归档活跃连接并释放单实例锁。
+- **Dock 图标与菜单栏**：Dock 显示应用图标与运行指示，顶部菜单栏同时保留状态图标与实时速率；关闭完整窗口只是隐藏，采集继续；选择「退出」或发送 `SIGTERM` 时停止采集、归档活跃连接并释放单实例锁。
 - **单实例**：已在运行时再次打开应用会向已有实例发送通知并显示看板，不会产生第二个进程。
 - **休眠唤醒**：系统唤醒后自动让采集器重新探测 Clash 控制接口。
 - **本地端口**：看板只监听 `127.0.0.1` 的随机空闲端口，随主进程退出而释放。
@@ -176,7 +176,7 @@ uv pip install --python .appenv/bin/python PyYAML pyobjc-framework-Cocoa pyobjc-
 打包要点：
 
 - `packaging/macos_app_entry.py` 是 `.app` 入口，固定传入 `app` 子命令；
-- Info.plist 关键项：`LSUIElement=true`（不占 Dock）、`CFBundleIdentifier=local.clash-verge-traffic-monitor`、`NSAppTransportSecurity.NSAllowsLocalNetworking=true`（允许 WKWebView 加载回环 HTTP 看板）；
+- Info.plist 关键项：`LSUIElement=false`（Dock 显示图标与运行指示，运行时激活策略为 `NSApplicationActivationPolicyRegular`）、`CFBundleIdentifier=local.clash-verge-traffic-monitor`、`NSAppTransportSecurity.NSAllowsLocalNetworking=true`（允许 WKWebView 加载回环 HTTP 看板）；
 - 静态资源（`index.html`、`menubar.png`、`menubar@2x.png`）作为包数据放入 `Contents/Resources/clash_traffic_monitor/static/`；`app.icns` 仅作为 `BUNDLE` 图标写入 `Contents/Resources/app.icns`（不在 `static/` 重复一份）；`PyYAML`、`objc`、`AppKit`、`Foundation`、`WebKit` 由 PyInstaller 自动收集；
 - 安装包瘦身：`menubar.spec` 使用 `optimize=2`（去掉文档字符串与 assert）并排除未使用模块（`multiprocessing`、`decimal`、`statistics`、`xmlrpc`、`tarfile` 等）；`build_app.sh` 仅对 `Contents/Frameworks` 下的 `.dylib` / `.so` 执行 `strip -x`（主可执行文件尾部由 PyInstaller 追加了 PYZ 归档，不能 strip）；DMG 使用 ULFO（LZFSE，macOS 10.11+ 原生支持，本应用最低要求 macOS 12）。当前产物约：`.app` 21 MB、`.zip` 10.2 MB、`.dmg` 10.3 MB；
 - 预构建包为 Apple Silicon（arm64）、ad-hoc 签名、未公证，适用于本机；Intel Mac 需在 Intel 机器上重新执行打包脚本；
