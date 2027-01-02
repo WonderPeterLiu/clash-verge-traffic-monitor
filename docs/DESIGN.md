@@ -339,7 +339,7 @@ CREATE TABLE node_delays (
 - `run_app(..., alert_provider=None)`：在函数内延迟导入 `AppKit`、`WebKit`、`objc` 与 `Foundation`，缺失时抛出 `MenubarError` 并给出安装提示，保证非 macOS 环境与 `run/collect/serve/doctor/export` 不受影响。`tick()` 读取 `alert_provider()` 并传入 `format_status`，标题或 tooltip 变化都会更新按钮。
 - `format_guard_menu(state)`（纯函数，可单测）：把代理守护状态映射为右键菜单状态行文本（`代理状态：正常（节点）` / `未开启` / `已开启但无法联网` / `正在…` / `代理守护已关闭` / `代理守护未运行` / `未知`）与各动作可用性（`check`、`ensure`、`fix`、`stop`），与看板按钮规则一致。
 - **UI 组成**：
-  - `NSApplication`（`Accessory` 策略，不占 Dock）；主菜单提供 `⌘O` 打开完整看板、`⌘R` 刷新、`⌘Q` 退出。
+  - `NSApplication`（`Regular` 策略，Dock 显示图标与运行指示，同时保留 `NSStatusItem` 菜单栏图标）；主菜单提供 `⌘O` 打开完整看板、`⌘R` 刷新、`⌘Q` 退出。
   - `NSStatusItem`（`NSVariableStatusItemLength`）：模板图标优先加载 `static/menubar.png`（自动配对 `@2x`），缺失时退回 SF Symbol `arrow.up.arrow.down`；标题使用等宽数字字体，每 0.5 秒由 `NSTimer` 调用 `tick()` 更新。
   - 左键：`NSPopover`（`Transient`，440×720）内嵌 `WKWebView` 加载 `url`，每次弹出前重载。右键：临时把菜单挂到状态项并 `performClick_` 弹出（打开完整看板 / 刷新看板 / 代理状态行 / 重新检测代理 / 开启代理 / 一键修复 / 关闭代理… / 退出）；菜单 `setAutoenablesItems_(False)`，由 `tick()` 每 0.5 秒根据 `guard_status_provider()` 调用 `refresh_guard_menu()` 更新状态行文本与各项 `setEnabled_`。
   - 完整窗口：`NSWindow`（1280×860，最小 720×560），`windowShouldClose_` 仅 `orderOut_` 隐藏，不结束进程。
